@@ -356,7 +356,7 @@ func TestDualWindows_BothDirections(t *testing.T) {
 }
 
 func TestFragmentedNVMe_4Kn_CompactAndRealign(t *testing.T) {
-	const logSize = uint64(4096) // 4Kn
+	const logSize = uint64(4096)            // 4Kn
 	sectorsPerMiB := model.OneMiB / logSize // 256
 	const totalMiB = uint64(1024)
 	totalSectors := totalMiB * sectorsPerMiB
@@ -939,4 +939,188 @@ func TestRandomizedPropertyVerification(t *testing.T) {
 		t.Fatalf("expected at least 150 verified random plans, got %d", verifiedCount)
 	}
 	t.Logf("verified %d/300 randomized plans cleanly", verifiedCount)
+}
+
+func TestAlignSectorsMalformedPhysicalSectorNoPanic(t *testing.T) {
+	cases := []struct {
+		name string
+		disk model.Disk
+		want uint64
+	}{
+		{
+			name: "physical_smaller_than_logical_non_divisor",
+			disk: model.Disk{LogicalSectorSize: 4096, PhysicalSectorSize: 3000},
+			want: 256,
+		},
+		{
+			name: "physical_one_byte",
+			disk: model.Disk{LogicalSectorSize: 512, PhysicalSectorSize: 1},
+			want: 2048,
+		},
+		{
+			name: "zero_logical_zero_physical",
+			disk: model.Disk{LogicalSectorSize: 0, PhysicalSectorSize: 0},
+			want: 2048,
+		},
+		{
+			name: "logical_4kn_physical_4kn",
+			disk: model.Disk{LogicalSectorSize: 4096, PhysicalSectorSize: 4096},
+			want: 256,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.disk.AlignSectors()
+			if got != tc.want {
+				t.Fatalf("AlignSectors() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVerifyPlanRejectsTamperedMoveBytesToCopy(t *testing.T) {
+	disk := makeDualBootWinLinuxDisk(true)
+	plan, err := PlanTransfer(disk, model.TransferRequest{
+		SourcePartitionID:           "win11",
+		TargetPartitionID:           "ubuntu",
+		AmountBytes:                 30 * giB,
+		AllowMovingSystemPartitions: true,
+		PreferOnlineMode:            true,
+	})
+	if err != nil {
+		t.Fatalf("PlanTransfer failed: %v", err)
+	}
+	moveIdx := -1
+	for i, op := range plan.Operations {
+		if op.Type == model.OpMove {
+			moveIdx = i
+			break
+		}
+	}
+	if moveIdx < 0 {
+		t.Fatal("expected at least one OpMove in plan")
+	}
+
+	orig := plan.Operations[moveIdx].BytesToCopy
+	plan.Operations[moveIdx].BytesToCopy = orig - 512
+	if err := VerifyPlan(plan); err == nil {
+		t.Fatal("expected VerifyPlan to reject truncated OpMove.BytesToCopy")
+	}
+	if plan.Verified {
+		t.Fatal("plan.Verified must be false after truncated BytesToCopy")
+	}
+
+	plan.Operations[moveIdx].BytesToCopy = orig + 512
+	if err := VerifyPlan(plan); err == nil {
+		t.Fatal("expected VerifyPlan to reject inflated OpMove.BytesToCopy")
+	}
+}
+
+func TestVerifyPlanRejectsInvertedOldBoundsNoUnderflow(t *testing.T) {
+	disk := makeDualBootWinLinuxDisk(true)
+	plan, err := PlanTransfer(disk, model.TransferRequest{
+		SourcePartitionID:           "win11",
+		TargetPartitionID:           "ubuntu",
+		AmountBytes:                 20 * giB,
+		AllowMovingSystemPartitions: true,
+		PreferOnlineMode:            true,
+	})
+	if err != nil {
+		t.Fatalf("PlanTransfer failed: %v", err)
+	}
+	if len(plan.Operations) == 0 {
+		t.Fatal("expected operations")
+	}
+	plan.Operations[0].OldStartLBA = 5000
+	plan.Operations[0].OldEndLBA = 4000
+	if err := VerifyPlan(plan); err == nil {
+		t.Fatal("expected VerifyPlan to reject inverted OldEndLBA < OldStartLBA")
+	}
+	if plan.Verified {
+		t.Fatal("plan.Verified must be false on inverted OldBounds")
+	}
+}
+
+func TestVerifyPlanRejectsGeometryMismatchAndExtendedMutation(t *testing.T) {
+	disk := makeDualBootWinLinuxDisk(true)
+	basePlan, err := PlanTransfer(disk, model.TransferRequest{
+		SourcePartitionID:           "win11",
+		TargetPartitionID:           "ubuntu",
+		AmountBytes:                 20 * giB,
+		AllowMovingSystemPartitions: true,
+		PreferOnlineMode:            true,
+	})
+	if err != nil {
+		t.Fatalf("PlanTransfer failed: %v", err)
+	}
+
+	// Geometry mismatch: AfterDisk.TableType altered.
+	p1 := *basePlan
+	p1.BeforeDisk = basePlan.BeforeDisk.Clone()
+	p1.AfterDisk = basePlan.AfterDisk.Clone()
+	p1.AfterDisk.TableType = model.TableMBR
+	if err := VerifyPlan(&p1); err == nil {
+		t.Fatal("expected VerifyPlan to reject TableType mismatch")
+	}
+
+	// Geometry mismatch: AfterDisk.LastUsableLBA altered.
+	p2 := *basePlan
+	p2.BeforeDisk = basePlan.BeforeDisk.Clone()
+	p2.AfterDisk = basePlan.AfterDisk.Clone()
+	p2.AfterDisk.LastUsableLBA -= 2048
+	if err := VerifyPlan(&p2); err == nil {
+		t.Fatal("expected VerifyPlan to reject LastUsableLBA mismatch")
+	}
+
+	// Geometry mismatch: invalid LogicalSectorSize (non-power-of-two).
+	p3 := *basePlan
+	p3.BeforeDisk = basePlan.BeforeDisk.Clone()
+	p3.AfterDisk = basePlan.AfterDisk.Clone()
+	p3.BeforeDisk.LogicalSectorSize = 600
+	p3.AfterDisk.LogicalSectorSize = 600
+	if err := VerifyPlan(&p3); err == nil {
+		t.Fatal("expected VerifyPlan to reject invalid LogicalSectorSize")
+	}
+
+	// Extended MBR container mutation check.
+	extDisk := model.Disk{
+		ID:                 "mbr-ext",
+		LogicalSectorSize:  512,
+		PhysicalSectorSize: 512,
+		TotalSectors:       200 * 2048,
+		SizeBytes:          200 * model.OneMiB,
+		TableType:          model.TableMBR,
+		MBRSignature:       0x12345678,
+		FirstUsableLBA:     2048,
+		LastUsableLBA:      200*2048 - 1,
+		Partitions: []model.Partition{
+			{ID: "p1", Index: 1, StartLBA: 2048, EndLBA: 50*2048 - 1, SizeBytes: 49 * model.OneMiB, Filesystem: model.FSNTFS},
+			{ID: "p2", Index: 2, StartLBA: 50 * 2048, EndLBA: 150*2048 - 1, SizeBytes: 100 * model.OneMiB, IsExtended: true, MBRType: 0x0F},
+			{ID: "p5", Index: 5, StartLBA: 51 * 2048, EndLBA: 100*2048 - 1, SizeBytes: 49 * model.OneMiB, IsLogical: true, Filesystem: model.FSExt4},
+		},
+	}
+	extAfter := extDisk.Clone()
+	extAfter.Partitions[1].EndLBA = 160*2048 - 1
+	extAfter.Partitions[1].SizeBytes = 110 * model.OneMiB
+	extPlan := &model.Plan{
+		DiskID:        extDisk.ID,
+		GoalSummary:   "tampered extended",
+		ExecutionMode: model.ExecOnline,
+		BeforeDisk:    extDisk,
+		AfterDisk:     extAfter,
+		Operations: []model.Operation{
+			{
+				StepNumber:  1,
+				Type:        model.OpExtend,
+				PartitionID: "p2",
+				OldStartLBA: extDisk.Partitions[1].StartLBA,
+				OldEndLBA:   extDisk.Partitions[1].EndLBA,
+				NewStartLBA: extAfter.Partitions[1].StartLBA,
+				NewEndLBA:   extAfter.Partitions[1].EndLBA,
+			},
+		},
+	}
+	if err := VerifyPlan(extPlan); err == nil {
+		t.Fatal("expected VerifyPlan to reject mutation of MBR IsExtended container")
+	}
 }

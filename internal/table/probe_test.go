@@ -96,11 +96,11 @@ func TestProbeFilesystemAllTypes(t *testing.T) {
 	t.Run("ext4_64bit", func(t *testing.T) {
 		buf := make([]byte, 4096)
 		sb := buf[1024:]
-		binary.LittleEndian.PutUint32(sb[0x04:], 100)  // blocks_lo
-		binary.LittleEndian.PutUint32(sb[0x0C:], 40)   // free_lo
-		binary.LittleEndian.PutUint32(sb[0x150:], 2)   // blocks_hi
-		binary.LittleEndian.PutUint32(sb[0x154:], 1)   // free_hi
-		binary.LittleEndian.PutUint32(sb[0x18:], 2)    // 4096B block size
+		binary.LittleEndian.PutUint32(sb[0x04:], 100) // blocks_lo
+		binary.LittleEndian.PutUint32(sb[0x0C:], 40)  // free_lo
+		binary.LittleEndian.PutUint32(sb[0x150:], 2)  // blocks_hi
+		binary.LittleEndian.PutUint32(sb[0x154:], 1)  // free_hi
+		binary.LittleEndian.PutUint32(sb[0x18:], 2)   // 4096B block size
 		binary.LittleEndian.PutUint16(sb[0x38:], 0xEF53)
 		binary.LittleEndian.PutUint32(sb[0x5C:], 0x0004)
 		binary.LittleEndian.PutUint32(sb[0x60:], 0x0040|0x0080|0x0200) // EXTENTS|64BIT|FLEX_BG

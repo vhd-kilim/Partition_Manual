@@ -8,12 +8,13 @@ import (
 
 // Sentinel errors returned by the execution engine and device implementations.
 var (
-	ErrInjectedCrash       = errors.New("engine: injected crash fault")
-	ErrOfflineModeRequired = errors.New("engine: plan requires offline pre-OS execution")
-	ErrUnalignedAccess     = errors.New("engine: unaligned device access")
-	ErrOutOfBounds         = errors.New("engine: offset or length exceeds device bounds")
-	ErrReadOnly            = errors.New("engine: device is read-only")
-	ErrUnsafeTrimRange     = errors.New("engine: trim range intersects partition or table metadata")
+	ErrInjectedCrash        = errors.New("engine: injected crash fault")
+	ErrOfflineModeRequired  = errors.New("engine: plan requires offline pre-OS execution")
+	ErrUnalignedAccess      = errors.New("engine: unaligned device access")
+	ErrOutOfBounds          = errors.New("engine: offset or length exceeds device bounds")
+	ErrReadOnly             = errors.New("engine: device is read-only")
+	ErrUnsafeTrimRange      = errors.New("engine: trim range intersects partition or table metadata")
+	ErrDeviceLayoutMismatch = errors.New("executor: device layout does not match plan BeforeDisk")
 )
 
 // BlockDevice abstracts a sector-addressable disk or binary disk image.

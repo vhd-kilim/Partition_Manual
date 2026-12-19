@@ -312,7 +312,7 @@ func (d Disk) AlignSectors() uint64 {
 	if physSectors > align {
 		align = physSectors
 	}
-	if d.PhysicalSectorSize > 0 && (align*logSize)%d.PhysicalSectorSize != 0 {
+	if d.PhysicalSectorSize > 0 && physSectors > 0 && (align*logSize)%d.PhysicalSectorSize != 0 {
 		rem := align % physSectors
 		if rem != 0 {
 			align += physSectors - rem

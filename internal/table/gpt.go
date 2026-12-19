@@ -552,7 +552,7 @@ func refreshGPTHeaders(tbl *GPTTable) (entryArray []byte, entryArrayBytes uint64
 		numEntries = gptDefaultEntryCount
 	}
 	if uint64(len(tbl.Entries)) > uint64(numEntries) {
-		if len(tbl.Entries) > math.MaxUint32 {
+		if uint64(len(tbl.Entries)) > math.MaxUint32 {
 			return nil, 0, nil, nil, 0, errors.New("too many GPT entries")
 		}
 		numEntries = uint32(len(tbl.Entries))
@@ -730,20 +730,37 @@ func WriteGPT(w io.WriterAt, tbl *GPTTable) error {
 		return errors.New("backup header offset overflow")
 	}
 
+	type syncer interface {
+		Sync() error
+	}
+
 	if _, err := w.WriteAt(mbrBuf, 0); err != nil {
 		return fmt.Errorf("write protective MBR: %w", err)
+	}
+	// Crash-atomic order: commit backup GPT first (entries then header + sync)
+	// before touching primary GPT, ensuring at least one valid CRC32 GPT copy
+	// exists after any power loss or partial write.
+	if _, err := w.WriteAt(paddedEntries, int64(backEntryOff)); err != nil {
+		return fmt.Errorf("write backup GPT entry array: %w", err)
+	}
+	if _, err := w.WriteAt(backBuf, int64(backHdrOff)); err != nil {
+		return fmt.Errorf("write backup GPT header: %w", err)
+	}
+	if s, ok := w.(syncer); ok {
+		if err := s.Sync(); err != nil {
+			return fmt.Errorf("sync backup GPT: %w", err)
+		}
 	}
 	if _, err := w.WriteAt(paddedEntries, int64(primEntryOff)); err != nil {
 		return fmt.Errorf("write primary GPT entry array: %w", err)
 	}
-	if _, err := w.WriteAt(paddedEntries, int64(backEntryOff)); err != nil {
-		return fmt.Errorf("write backup GPT entry array: %w", err)
-	}
 	if _, err := w.WriteAt(primBuf, int64(sectorSize)); err != nil {
 		return fmt.Errorf("write primary GPT header: %w", err)
 	}
-	if _, err := w.WriteAt(backBuf, int64(backHdrOff)); err != nil {
-		return fmt.Errorf("write backup GPT header: %w", err)
+	if s, ok := w.(syncer); ok {
+		if err := s.Sync(); err != nil {
+			return fmt.Errorf("sync primary GPT: %w", err)
+		}
 	}
 
 	tbl.ProtectiveMBR = mbrBuf

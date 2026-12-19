@@ -841,3 +841,123 @@ func writeTempFile(t *testing.T, path string, data []byte) {
 		t.Fatalf("writeTempFile: %v", err)
 	}
 }
+
+func TestExecutePlanPreflightRejectsReapplyAndWrongDevice(t *testing.T) {
+	tmp := t.TempDir()
+	imgPath := filepath.Join(tmp, "disk_a.img")
+	otherImgPath := filepath.Join(tmp, "disk_b.img")
+	journalPath := filepath.Join(tmp, "disk_a.journal.json")
+
+	disk, err := CreateTestDiskImage(imgPath, "dualboot-win11-ubuntu")
+	if err != nil {
+		t.Fatalf("CreateTestDiskImage A: %v", err)
+	}
+	if _, err := CreateTestDiskImage(otherImgPath, "dual-windows-10-11"); err != nil {
+		t.Fatalf("CreateTestDiskImage B: %v", err)
+	}
+
+	var winID, ubuntuID string
+	for _, p := range disk.Partitions {
+		switch p.OSRole {
+		case model.RoleWindowsActive:
+			winID = p.ID
+		case model.RoleLinux:
+			ubuntuID = p.ID
+		}
+	}
+	if winID == "" || ubuntuID == "" {
+		t.Fatalf("expected win11 and ubuntu partitions, got %+v", disk.Partitions)
+	}
+
+	plan, err := planner.PlanTransfer(*disk, model.TransferRequest{
+		SourcePartitionID:           winID,
+		TargetPartitionID:           ubuntuID,
+		AmountBytes:                 8 * model.OneMiB,
+		AllowMovingSystemPartitions: true,
+		PreferOnlineMode:            true,
+	})
+	if err != nil {
+		t.Fatalf("PlanTransfer: %v", err)
+	}
+
+	// First application must succeed.
+	devA, err := OpenFileDevice(imgPath, disk.LogicalSectorSize, false)
+	if err != nil {
+		t.Fatalf("OpenFileDevice A: %v", err)
+	}
+	if _, err := ExecutePlan(nil, devA, plan, ExecOptions{
+		JournalPath: journalPath,
+		ChunkSize:   512 * 1024,
+	}); err != nil {
+		_ = devA.Close()
+		t.Fatalf("first ExecutePlan failed: %v", err)
+	}
+	if err := devA.Close(); err != nil {
+		t.Fatalf("close devA: %v", err)
+	}
+
+	afterFirstBytes, err := os.ReadFile(imgPath)
+	if err != nil {
+		t.Fatalf("ReadFile A after first apply: %v", err)
+	}
+	afterFirstHash := sha256Hex(afterFirstBytes)
+
+	// 1. Re-applying the exact same plan to disk A must be rejected without modifying a byte.
+	devA2, err := OpenFileDevice(imgPath, disk.LogicalSectorSize, false)
+	if err != nil {
+		t.Fatalf("reopen devA: %v", err)
+	}
+	_, err = ExecutePlan(nil, devA2, plan, ExecOptions{
+		JournalPath: filepath.Join(tmp, "reapply.journal.json"),
+		ChunkSize:   512 * 1024,
+	})
+	_ = devA2.Close()
+	if !errors.Is(err, ErrDeviceLayoutMismatch) {
+		t.Fatalf("expected ErrDeviceLayoutMismatch on reapply, got %v", err)
+	}
+	afterReapplyBytes, err := os.ReadFile(imgPath)
+	if err != nil {
+		t.Fatalf("ReadFile A after rejected reapply: %v", err)
+	}
+	if got := sha256Hex(afterReapplyBytes); got != afterFirstHash {
+		t.Fatalf("reapply modified disk despite preflight error: got %s, want %s", got, afterFirstHash)
+	}
+
+	// 2. Applying disk A's plan to disk B (different DiskGUID) must be rejected.
+	devB, err := OpenFileDevice(otherImgPath, disk.LogicalSectorSize, false)
+	if err != nil {
+		t.Fatalf("OpenFileDevice B: %v", err)
+	}
+	_, err = ExecutePlan(nil, devB, plan, ExecOptions{
+		JournalPath: filepath.Join(tmp, "wrong_disk.journal.json"),
+		ChunkSize:   512 * 1024,
+	})
+	_ = devB.Close()
+	if !errors.Is(err, ErrDeviceLayoutMismatch) {
+		t.Fatalf("expected ErrDeviceLayoutMismatch on wrong disk, got %v", err)
+	}
+
+	// 3. Resuming an incomplete journal from disk A against disk B must also be rejected.
+	incompleteJournalPath := filepath.Join(tmp, "incomplete.journal.json")
+	j, err := LoadJournal(journalPath)
+	if err != nil {
+		t.Fatalf("LoadJournal: %v", err)
+	}
+	j.Completed = false
+	j.CurrentStepIndex = 1
+	j.StepPhase = PhasePending
+	if err := SaveJournalAtomic(incompleteJournalPath, j); err != nil {
+		t.Fatalf("SaveJournalAtomic: %v", err)
+	}
+	devB2, err := OpenFileDevice(otherImgPath, disk.LogicalSectorSize, false)
+	if err != nil {
+		t.Fatalf("reopen devB: %v", err)
+	}
+	_, err = ResumeFromJournal(nil, devB2, incompleteJournalPath, ExecOptions{
+		ChunkSize: 512 * 1024,
+	})
+	_ = devB2.Close()
+	if !errors.Is(err, ErrDeviceLayoutMismatch) {
+		t.Fatalf("expected ErrDeviceLayoutMismatch on ResumeFromJournal with wrong disk, got %v", err)
+	}
+}

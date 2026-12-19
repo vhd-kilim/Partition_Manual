@@ -123,7 +123,7 @@ curl -fsS \
 {
   "schema_version": "1.0",
   "generated_at": "2026-12-19T23:00:00Z",
-  "mode": "demo",
+  "mode": "simulation",
   "environment": {
     "os": "linux",
     "arch": "amd64",

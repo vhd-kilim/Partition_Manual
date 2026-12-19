@@ -248,7 +248,7 @@ func TestScenariosLoadAndTransferReorgPlan(t *testing.T) {
 		"disk_id":                        "dualboot-win11-ubuntu",
 		"source_partition_id":            "p-win11",
 		"target_partition_id":            "p-ubuntu",
-		"amount_bytes":                   40 * 1024 * 1024 * 1024,
+		"amount_bytes":                   uint64(40) * 1024 * 1024 * 1024,
 		"use_existing_free_first":        true,
 		"allow_moving_system_partitions": true,
 	}, nil)

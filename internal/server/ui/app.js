@@ -1081,13 +1081,52 @@
     }
   }
 
-  function renderAll(applySmartDefaults = false) {
+  function renderPlanIdle(message) {
+    el('plan-error').classList.add('hidden');
+    el('reorg-banner').classList.add('hidden');
+    el('offline-banner').classList.add('hidden');
+    el('plan-goal').textContent = message || 'Ajuste os controles acima para planejar uma nova operação.';
+
+    const vBadge = el('plan-verified-badge');
+    vBadge.className = 'status-pill status-ok';
+    vBadge.textContent = 'Concluído';
+    el('plan-hash-badge').classList.add('hidden');
+
+    el('btn-export-plan').disabled = true;
+    el('btn-apply').disabled = true;
+
+    const disk = activeDisk();
+    if (disk) {
+      renderDiskMap(el('map-before'), disk, { compact: true });
+      renderDiskMap(el('map-after'), disk, { compact: true });
+    }
+    el('metric-copy').textContent = '—';
+    el('metric-ssd-write').textContent = '—';
+    el('metric-trim').textContent = '—';
+    el('metric-duration').textContent = '—';
+    el('metric-align').textContent = '—';
+
+    const tbody = el('operations-tbody');
+    clearNode(tbody);
+    const tr = document.createElement('tr');
+    const td = makeEl('td', 'empty-cell', 'Ajuste os controles acima para planejar uma nova operação.');
+    td.colSpan = 6;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+
+    clearNode(el('safety-checks'));
+    clearNode(el('plan-notes'));
+  }
+
+  function renderAll(applySmartDefaults = false, autoPlan = true) {
     updateHeader();
     renderDiskSelector();
     renderCurrentMap();
     populateWorkbenchSelectors(applySmartDefaults);
     renderPartitionTable();
-    schedulePlan(true);
+    if (autoPlan) {
+      schedulePlan(true);
+    }
     if (state.auditVisible) {
       void loadAudit(false);
     }
@@ -1325,7 +1364,8 @@
             state.disks = Array.isArray(disksResp.disks) ? disksResp.disks : state.disks;
             state.activeDiskId = disksResp.active_disk_id || state.activeDiskId;
             state.currentPlan = null;
-            renderAll(false);
+            renderAll(true, false);
+            renderPlanIdle('Alterações aplicadas com sucesso. Ajuste os controles acima para planejar uma nova operação.');
           } catch (refreshErr) {
             showToast(refreshErr.message || 'Falha ao atualizar layout do disco.', 'error');
           }

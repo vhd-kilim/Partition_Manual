@@ -660,3 +660,111 @@ func TestGPTHeaderExtraAndCRC32Independence(t *testing.T) {
 		t.Fatalf("manual backup CRC mismatch: got 0x%08X, want 0x%08X", got, backCRC)
 	}
 }
+
+type faultGPTWriter struct {
+	*memDisk
+	writes    int
+	failAfter int
+	syncs     int
+}
+
+func (f *faultGPTWriter) WriteAt(p []byte, off int64) (int, error) {
+	if f.writes >= f.failAfter {
+		return 0, errors.New("injected write failure")
+	}
+	f.writes++
+	return f.memDisk.WriteAt(p, off)
+}
+
+func (f *faultGPTWriter) Sync() error {
+	f.syncs++
+	return nil
+}
+
+func TestWriteGPTCrashAtomicEveryStep(t *testing.T) {
+	const sectorSize = 512
+	const totalSectors = 4096
+
+	// Baseline committed GPT image with one partition [2048..3071].
+	baseTbl := CreateEmptyGPT(totalSectors, sectorSize, "11223344-5566-4788-99AA-BBCCDDEEFF00")
+	typeGUID, err := ParseGUID(GUIDBasicData)
+	if err != nil {
+		t.Fatalf("ParseGUID type: %v", err)
+	}
+	uniqGUID, err := ParseGUID("AABBCCDD-1122-4333-8444-556677889900")
+	if err != nil {
+		t.Fatalf("ParseGUID unique: %v", err)
+	}
+	baseTbl.Entries[0] = GPTEntry{
+		TypeGUID:   typeGUID,
+		UniqueGUID: uniqGUID,
+		FirstLBA:   2048,
+		LastLBA:    3071,
+		Name:       "Data",
+	}
+
+	baseImg := newMemDisk(totalSectors, sectorSize)
+	if err := WriteGPT(baseImg, baseTbl); err != nil {
+		t.Fatalf("baseline WriteGPT failed: %v", err)
+	}
+
+	// Count total WriteAt calls in a clean update (protective MBR + backup entries + backup hdr + primary entries + primary hdr = 5).
+	probeImg := newMemDisk(totalSectors, sectorSize)
+	copy(probeImg.data, baseImg.data)
+	updatedTbl, err := ParseGPT(probeImg, totalSectors, sectorSize)
+	if err != nil {
+		t.Fatalf("ParseGPT baseline: %v", err)
+	}
+	updatedTbl.Entries[0].LastLBA = 3583
+	probeWriter := &faultGPTWriter{memDisk: probeImg, failAfter: 100}
+	if err := WriteGPT(probeWriter, updatedTbl); err != nil {
+		t.Fatalf("probe WriteGPT failed: %v", err)
+	}
+	if probeWriter.writes != 5 {
+		t.Fatalf("expected 5 WriteAt calls in WriteGPT, got %d", probeWriter.writes)
+	}
+	if probeWriter.syncs != 2 {
+		t.Fatalf("expected 2 Sync calls (backup + primary), got %d", probeWriter.syncs)
+	}
+
+	// Crash after every single WriteAt call (1..4) and verify ParseGPT still returns
+	// either the intact old layout (LastLBA=3071) or the intact new layout (LastLBA=3583).
+	for failAfter := 0; failAfter < probeWriter.writes; failAfter++ {
+		crashImg := newMemDisk(totalSectors, sectorSize)
+		copy(crashImg.data, baseImg.data)
+		tbl, err := ParseGPT(crashImg, totalSectors, sectorSize)
+		if err != nil {
+			t.Fatalf("failAfter=%d ParseGPT before write: %v", failAfter, err)
+		}
+		tbl.Entries[0].LastLBA = 3583
+
+		fw := &faultGPTWriter{memDisk: crashImg, failAfter: failAfter}
+		if err := WriteGPT(fw, tbl); err == nil {
+			t.Fatalf("failAfter=%d expected WriteGPT error, got nil", failAfter)
+		}
+
+		recovered, err := ParseGPT(crashImg, totalSectors, sectorSize)
+		if err != nil {
+			t.Fatalf("failAfter=%d ParseGPT failed after partial write: %v", failAfter, err)
+		}
+		gotEnd := recovered.Entries[0].LastLBA
+		if gotEnd != 3071 && gotEnd != 3583 {
+			t.Fatalf("failAfter=%d unexpected recovered LastLBA=%d (want 3071 or 3583)", failAfter, gotEnd)
+		}
+		// Writes 0..2: MBR, backup entries, backup header. Primary is still completely intact (3071).
+		// Write 3 fails before touching primary entries, so primary remains intact (3071).
+		// Write 4 fails after writing new primary entries but before new primary header, so
+		// ParseGPT detects primary CRC mismatch and falls back to the intact new backup (3583).
+		if failAfter <= 3 && gotEnd != 3071 {
+			t.Fatalf("failAfter=%d expected intact old primary layout 3071, got %d", failAfter, gotEnd)
+		}
+		if failAfter == 4 {
+			if gotEnd != 3583 {
+				t.Fatalf("failAfter=%d expected new backup layout 3583, got %d", failAfter, gotEnd)
+			}
+			if !recovered.UsedBackupFallback {
+				t.Fatalf("failAfter=%d expected UsedBackupFallback=true when primary is stale/partial", failAfter)
+			}
+		}
+	}
+}

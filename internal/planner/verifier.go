@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -106,6 +107,51 @@ func VerifyPlan(plan *model.Plan) error {
 		logicalUnchanged = false
 	}
 
+	// Track MBR extended containers remain completely unchanged.
+	extendedUnchanged := true
+	beforeExtended := make(map[string]model.Partition)
+	for _, p := range plan.BeforeDisk.Partitions {
+		if p.IsExtended {
+			beforeExtended[p.ID] = p
+		}
+	}
+	afterExtendedCount := 0
+	for _, p := range plan.AfterDisk.Partitions {
+		if p.IsExtended {
+			afterExtendedCount++
+			bp, ok := beforeExtended[p.ID]
+			if !ok || bp.StartLBA != p.StartLBA || bp.EndLBA != p.EndLBA {
+				extendedUnchanged = false
+			}
+		}
+	}
+	if afterExtendedCount != len(beforeExtended) {
+		extendedUnchanged = false
+	}
+
+	// Validate base geometry consistency between BeforeDisk and AfterDisk.
+	geometryErr := ""
+	isPow2Sector := func(s uint64) bool {
+		return s >= 512 && (s&(s-1)) == 0
+	}
+	if plan.BeforeDisk.LogicalSectorSize != 0 && !isPow2Sector(plan.BeforeDisk.LogicalSectorSize) {
+		geometryErr = fmt.Sprintf("LogicalSectorSize inválido em BeforeDisk: %d (esperado potência de 2 >= 512).", plan.BeforeDisk.LogicalSectorSize)
+	} else if plan.AfterDisk.LogicalSectorSize != 0 && !isPow2Sector(plan.AfterDisk.LogicalSectorSize) {
+		geometryErr = fmt.Sprintf("LogicalSectorSize inválido em AfterDisk: %d (esperado potência de 2 >= 512).", plan.AfterDisk.LogicalSectorSize)
+	} else if plan.AfterDisk.LogicalSectorSize != 0 && plan.BeforeDisk.LogicalSectorSize != 0 && plan.BeforeDisk.LogicalSectorSize != plan.AfterDisk.LogicalSectorSize {
+		geometryErr = fmt.Sprintf("LogicalSectorSize divergiu: BeforeDisk=%d vs AfterDisk=%d.", plan.BeforeDisk.LogicalSectorSize, plan.AfterDisk.LogicalSectorSize)
+	} else if plan.BeforeDisk.TableType != plan.AfterDisk.TableType {
+		geometryErr = fmt.Sprintf("TableType divergiu: BeforeDisk=%s vs AfterDisk=%s.", plan.BeforeDisk.TableType, plan.AfterDisk.TableType)
+	} else if plan.BeforeDisk.FirstUsableLBA != plan.AfterDisk.FirstUsableLBA || plan.BeforeDisk.LastUsableLBA != plan.AfterDisk.LastUsableLBA {
+		geometryErr = fmt.Sprintf("Limites utilizáveis divergiram: BeforeDisk=[%d, %d] vs AfterDisk=[%d, %d].", plan.BeforeDisk.FirstUsableLBA, plan.BeforeDisk.LastUsableLBA, plan.AfterDisk.FirstUsableLBA, plan.AfterDisk.LastUsableLBA)
+	} else if plan.BeforeDisk.TotalSectors != 0 && plan.AfterDisk.TotalSectors != 0 && plan.BeforeDisk.TotalSectors != plan.AfterDisk.TotalSectors {
+		geometryErr = fmt.Sprintf("TotalSectors divergiu: BeforeDisk=%d vs AfterDisk=%d.", plan.BeforeDisk.TotalSectors, plan.AfterDisk.TotalSectors)
+	} else if plan.BeforeDisk.DiskGUID != "" && plan.AfterDisk.DiskGUID != "" && !strings.EqualFold(plan.BeforeDisk.DiskGUID, plan.AfterDisk.DiskGUID) {
+		geometryErr = fmt.Sprintf("DiskGUID divergiu: BeforeDisk=%s vs AfterDisk=%s.", plan.BeforeDisk.DiskGUID, plan.AfterDisk.DiskGUID)
+	} else if plan.BeforeDisk.MBRSignature != 0 && plan.AfterDisk.MBRSignature != 0 && plan.BeforeDisk.MBRSignature != plan.AfterDisk.MBRSignature {
+		geometryErr = fmt.Sprintf("MBRSignature divergiu: BeforeDisk=0x%08X vs AfterDisk=0x%08X.", plan.BeforeDisk.MBRSignature, plan.AfterDisk.MBRSignature)
+	}
+
 	noOverlapOK := true
 	noOverlapDetail := "Nenhuma sobreposição detectada em nenhuma etapa."
 	inBoundsOK := true
@@ -174,6 +220,21 @@ func VerifyPlan(plan *model.Plan) error {
 			continue
 		}
 
+		if op.OldEndLBA < op.OldStartLBA {
+			if inBoundsOK {
+				inBoundsOK = false
+				inBoundsDetail = fmt.Sprintf("%s: faixa inicial inválida [%d, %d].", stepDesc, op.OldStartLBA, op.OldEndLBA)
+			}
+			continue
+		}
+		if _, isExt := beforeExtended[op.PartitionID]; isExt && op.Type != model.OpTrimGap {
+			if copyDirOK {
+				copyDirOK = false
+				copyDirDetail = fmt.Sprintf("%s: contêiner estendido MBR %s não pode ser modificado.", stepDesc, op.PartitionID)
+			}
+			continue
+		}
+
 		oldLen := op.OldEndLBA - op.OldStartLBA + 1
 		newLen := op.NewEndLBA - op.NewStartLBA + 1
 
@@ -197,6 +258,20 @@ func VerifyPlan(plan *model.Plan) error {
 				if copyDirOK {
 					copyDirOK = false
 					copyDirDetail = fmt.Sprintf("%s: move alterou comprimento de %d para %d setores.", stepDesc, oldLen, newLen)
+				}
+			}
+			if oldLen > math.MaxUint64/logSize {
+				if copyDirOK {
+					copyDirOK = false
+					copyDirDetail = fmt.Sprintf("%s: overflow ao calcular bytes a copiar (%d setores * %d bytes).", stepDesc, oldLen, logSize)
+				}
+			} else {
+				wantCopyBytes := oldLen * logSize
+				if op.BytesToCopy != wantCopyBytes {
+					if copyDirOK {
+						copyDirOK = false
+						copyDirDetail = fmt.Sprintf("%s: bytes_to_copy=%d diverge do tamanho da partição (%d bytes).", stepDesc, op.BytesToCopy, wantCopyBytes)
+					}
 				}
 			}
 			if op.NewStartLBA > op.OldStartLBA {
@@ -284,10 +359,14 @@ func VerifyPlan(plan *model.Plan) error {
 	}
 
 	// Exact post-state check.
-	exactOK := logicalUnchanged && len(afterTop) == len(state)
+	exactOK := logicalUnchanged && extendedUnchanged && geometryErr == "" && len(afterTop) == len(state)
 	exactDetail := "Estado final simulado corresponde exatamente a AfterDisk."
-	if !logicalUnchanged {
+	if geometryErr != "" {
+		exactDetail = geometryErr
+	} else if !logicalUnchanged {
 		exactDetail = "Partições lógicas MBR foram alteradas indevidamente entre BeforeDisk e AfterDisk."
+	} else if !extendedUnchanged {
+		exactDetail = "Contêiner estendido MBR foi alterado indevidamente entre BeforeDisk e AfterDisk."
 	} else if len(afterTop) != len(state) {
 		exactDetail = fmt.Sprintf("Quantidade de partições divergente: simulado=%d, AfterDisk=%d.", len(state), len(afterTop))
 	} else {

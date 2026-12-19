@@ -321,12 +321,25 @@ func deviceIoControl(handle syscall.Handle, code uint32, in, out []byte) (uint32
 
 func setFilePointerEx(handle syscall.Handle, offset int64, moveMethod uint32) (int64, error) {
 	var newPos int64
-	r1, _, err := procSetFilePointerEx.Call(
-		uintptr(handle),
-		uintptr(offset),
-		uintptr(unsafe.Pointer(&newPos)),
-		uintptr(moveMethod),
-	)
+	var r1 uintptr
+	var err error
+	if unsafe.Sizeof(uintptr(0)) == 4 {
+		// On 32-bit Windows (GOARCH=386), int64 liDistanceToMove spans two uintptr slots (lo, hi).
+		r1, _, err = procSetFilePointerEx.Call(
+			uintptr(handle),
+			uintptr(uint32(offset)),
+			uintptr(uint32(uint64(offset)>>32)),
+			uintptr(unsafe.Pointer(&newPos)),
+			uintptr(moveMethod),
+		)
+	} else {
+		r1, _, err = procSetFilePointerEx.Call(
+			uintptr(handle),
+			uintptr(offset),
+			uintptr(unsafe.Pointer(&newPos)),
+			uintptr(moveMethod),
+		)
+	}
 	if r1 == 0 {
 		if err == nil || err == syscall.Errno(0) {
 			return 0, fmt.Errorf("SetFilePointerEx(%d) falhou", offset)

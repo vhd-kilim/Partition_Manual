@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/vhd-kilim/Partition_Manual/internal/model"
@@ -123,6 +125,9 @@ func ExecutePlan(ctx context.Context, dev BlockDevice, plan *model.Plan, opts Ex
 	if err != nil {
 		return nil, err
 	}
+	if err := verifyDeviceMatchesBeforeDisk(dev, ts, plan.BeforeDisk); err != nil {
+		return nil, err
+	}
 
 	j := &Journal{
 		PlanID:           plan.PlanID,
@@ -142,6 +147,120 @@ func ExecutePlan(ctx context.Context, dev BlockDevice, plan *model.Plan, opts Ex
 	}
 
 	return runPlan(ctx, dev, ts, j, opts)
+}
+
+func verifyDeviceIdentity(dev BlockDevice, ts *tableState, expected model.Disk) error {
+	sectorSize := dev.SectorSize()
+	if sectorSize == 0 {
+		return fmt.Errorf("%w: device sector size is zero", ErrDeviceLayoutMismatch)
+	}
+	if expected.SizeBytes > 0 && dev.SizeBytes() != expected.SizeBytes {
+		return fmt.Errorf("%w: device size %d bytes != expected %d bytes", ErrDeviceLayoutMismatch, dev.SizeBytes(), expected.SizeBytes)
+	}
+	totalSectors := dev.SizeBytes() / sectorSize
+	if expected.TotalSectors > 0 && totalSectors != expected.TotalSectors {
+		return fmt.Errorf("%w: device total sectors %d != expected %d", ErrDeviceLayoutMismatch, totalSectors, expected.TotalSectors)
+	}
+	switch ts.tableType {
+	case model.TableGPT:
+		if ts.gpt == nil {
+			return fmt.Errorf("%w: missing parsed GPT table", ErrDeviceLayoutMismatch)
+		}
+		actualGUID := table.FormatGUID(ts.gpt.PrimaryHeader.DiskGUID)
+		if expected.DiskGUID != "" && !strings.EqualFold(actualGUID, expected.DiskGUID) {
+			return fmt.Errorf("%w: GPT DiskGUID mismatch (device=%s, plan=%s)", ErrDeviceLayoutMismatch, actualGUID, expected.DiskGUID)
+		}
+		if expected.FirstUsableLBA != 0 && ts.gpt.PrimaryHeader.FirstUsableLBA != expected.FirstUsableLBA {
+			return fmt.Errorf("%w: GPT FirstUsableLBA mismatch (device=%d, plan=%d)", ErrDeviceLayoutMismatch, ts.gpt.PrimaryHeader.FirstUsableLBA, expected.FirstUsableLBA)
+		}
+		if expected.LastUsableLBA != 0 && ts.gpt.PrimaryHeader.LastUsableLBA != expected.LastUsableLBA {
+			return fmt.Errorf("%w: GPT LastUsableLBA mismatch (device=%d, plan=%d)", ErrDeviceLayoutMismatch, ts.gpt.PrimaryHeader.LastUsableLBA, expected.LastUsableLBA)
+		}
+	case model.TableMBR:
+		if ts.mbr == nil {
+			return fmt.Errorf("%w: missing parsed MBR table", ErrDeviceLayoutMismatch)
+		}
+		if expected.MBRSignature != 0 && ts.mbr.DiskSignature != expected.MBRSignature {
+			return fmt.Errorf("%w: MBR signature mismatch (device=0x%08X, plan=0x%08X)", ErrDeviceLayoutMismatch, ts.mbr.DiskSignature, expected.MBRSignature)
+		}
+	}
+	return nil
+}
+
+func verifyDeviceMatchesBeforeDisk(dev BlockDevice, ts *tableState, before model.Disk) error {
+	if err := verifyDeviceIdentity(dev, ts, before); err != nil {
+		return err
+	}
+
+	var expectedTop []model.Partition
+	for _, p := range before.Partitions {
+		if p.IsLogical {
+			continue
+		}
+		expectedTop = append(expectedTop, p)
+	}
+	sort.Slice(expectedTop, func(i, j int) bool {
+		if expectedTop[i].StartLBA == expectedTop[j].StartLBA {
+			return expectedTop[i].EndLBA < expectedTop[j].EndLBA
+		}
+		return expectedTop[i].StartLBA < expectedTop[j].StartLBA
+	})
+
+	switch ts.tableType {
+	case model.TableGPT:
+		var actual []table.GPTEntry
+		for _, e := range ts.gpt.Entries {
+			if e.IsUnused() {
+				continue
+			}
+			actual = append(actual, e)
+		}
+		sort.Slice(actual, func(i, j int) bool {
+			if actual[i].FirstLBA == actual[j].FirstLBA {
+				return actual[i].LastLBA < actual[j].LastLBA
+			}
+			return actual[i].FirstLBA < actual[j].FirstLBA
+		})
+		if len(actual) != len(expectedTop) {
+			return fmt.Errorf("%w: GPT partition count mismatch (device=%d, plan=%d)", ErrDeviceLayoutMismatch, len(actual), len(expectedTop))
+		}
+		for i, exp := range expectedTop {
+			act := actual[i]
+			if act.FirstLBA != exp.StartLBA || act.LastLBA != exp.EndLBA {
+				return fmt.Errorf("%w: GPT partition %q bounds mismatch (device=[%d..%d], plan=[%d..%d])", ErrDeviceLayoutMismatch, exp.ID, act.FirstLBA, act.LastLBA, exp.StartLBA, exp.EndLBA)
+			}
+			actGUID := table.FormatGUID(act.UniqueGUID)
+			if exp.UniqueGUID != "" && !strings.EqualFold(actGUID, exp.UniqueGUID) {
+				return fmt.Errorf("%w: GPT partition %q UniqueGUID mismatch (device=%s, plan=%s)", ErrDeviceLayoutMismatch, exp.ID, actGUID, exp.UniqueGUID)
+			}
+		}
+	case model.TableMBR:
+		var actual []table.MBREntry
+		for _, e := range ts.mbr.Primary {
+			if e.SectorCount == 0 {
+				continue
+			}
+			actual = append(actual, e)
+		}
+		sort.Slice(actual, func(i, j int) bool {
+			return actual[i].StartLBA < actual[j].StartLBA
+		})
+		if len(actual) != len(expectedTop) {
+			return fmt.Errorf("%w: MBR primary partition count mismatch (device=%d, plan=%d)", ErrDeviceLayoutMismatch, len(actual), len(expectedTop))
+		}
+		for i, exp := range expectedTop {
+			act := actual[i]
+			actStart := act.StartLBA
+			actEnd := actStart + act.SectorCount - 1
+			if actStart != exp.StartLBA || actEnd != exp.EndLBA {
+				return fmt.Errorf("%w: MBR partition %q bounds mismatch (device=[%d..%d], plan=[%d..%d])", ErrDeviceLayoutMismatch, exp.ID, actStart, actEnd, exp.StartLBA, exp.EndLBA)
+			}
+			if exp.MBRType != 0 && act.Type != exp.MBRType {
+				return fmt.Errorf("%w: MBR partition %q type mismatch (device=0x%02X, plan=0x%02X)", ErrDeviceLayoutMismatch, exp.ID, act.Type, exp.MBRType)
+			}
+		}
+	}
+	return nil
 }
 
 // ResumeFromJournal loads a persisted Journal, re-verifies its plan, reconstructs
@@ -188,6 +307,9 @@ func ResumeFromJournal(ctx context.Context, dev BlockDevice, journalPath string,
 
 	ts, err := loadTableState(dev, j.Plan.BeforeDisk.TableType)
 	if err != nil {
+		return nil, err
+	}
+	if err := verifyDeviceIdentity(dev, ts, j.Plan.BeforeDisk); err != nil {
 		return nil, err
 	}
 
@@ -348,12 +470,14 @@ func runPlan(ctx context.Context, dev BlockDevice, ts *tableState, j *Journal, o
 			if err != nil {
 				return failAndSave(i, op, fmt.Errorf("executor: invalid move destination bounds on %q: %w", op.PartitionID, err))
 			}
+			if oldSizeBytes != newSizeBytes {
+				return failAndSave(i, op, fmt.Errorf("executor: move size mismatch on %q (old=%d, new=%d)", op.PartitionID, oldSizeBytes, newSizeBytes))
+			}
 			copyLen := op.BytesToCopy
 			if copyLen == 0 {
-				copyLen = min(oldSizeBytes, newSizeBytes)
-			}
-			if copyLen > oldSizeBytes || copyLen > newSizeBytes {
-				return failAndSave(i, op, fmt.Errorf("executor: move copy length %d exceeds partition bounds (old=%d, new=%d)", copyLen, oldSizeBytes, newSizeBytes))
+				copyLen = oldSizeBytes
+			} else if copyLen != oldSizeBytes {
+				return failAndSave(i, op, fmt.Errorf("executor: move copy length %d does not match partition size %d on %q", copyLen, oldSizeBytes, op.PartitionID))
 			}
 
 			srcOff := op.OldStartLBA * sectorSize

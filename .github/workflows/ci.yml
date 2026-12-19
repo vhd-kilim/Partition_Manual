@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+
+      - name: Check gofmt
+        shell: bash
+        run: |
+          UNFORMATTED="$(gofmt -l .)"
+          if [ -n "$UNFORMATTED" ]; then
+            echo "Arquivos sem formatação gofmt:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+
+      - name: go vet (host + Windows cross-check)
+        shell: bash
+        run: |
+          go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+
+      - name: go test -race
+        shell: bash
+        run: go test -race -count=1 ./...
+
+      - name: Build Windows executable
+        shell: bash
+        run: |
+          mkdir -p dist
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/PartitionManual.exe ./cmd/partition-manual
+
+      - name: Build native CLI binary for E2E
+        if: runner.os == 'Linux'
+        shell: bash
+        run: go build -trimpath -o dist/partition-manual ./cmd/partition-manual
+
+      - name: E2E CLI smoke test (64 MiB GPT dual-boot image)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            BIN="./dist/PartitionManual.exe"
+          else
+            BIN="./dist/partition-manual"
+          fi
+
+          WORKDIR="${RUNNER_TEMP}/pm-e2e"
+          rm -rf "$WORKDIR"
+          mkdir -p "$WORKDIR"
+          IMG="${WORKDIR}/dualboot.img"
+          PLAN="${WORKDIR}/plan.json"
+          JOURNAL="${WORKDIR}/dualboot.img.journal.json"
+
+          echo "1. Criando imagem GPT real de 64 MiB (dualboot-win11-ubuntu)..."
+          "$BIN" create-test-image --scenario dualboot-win11-ubuntu --out "$IMG" > "${WORKDIR}/create.json"
+          grep -q '"dualboot-win11-ubuntu"' "${WORKDIR}/create.json"
+
+          echo "2. Inspecionando imagem antes da reorganização..."
+          "$BIN" inspect --image "$IMG" --json > "${WORKDIR}/before.json"
+          grep -q '"table_type": "gpt"' "${WORKDIR}/before.json"
+          grep -q '"id": "p3"' "${WORKDIR}/before.json"
+          grep -q '"id": "p4"' "${WORKDIR}/before.json"
+          grep -q '"id": "p5"' "${WORKDIR}/before.json"
+
+          echo "3. Planejando transferência de 6 MiB de Windows 11 (p3) para Ubuntu (p5) atravessando WinRE (p4)..."
+          "$BIN" plan transfer \
+            --image "$IMG" \
+            --source p3 \
+            --target p5 \
+            --amount-mb 6 \
+            --allow-system=true \
+            --out "$PLAN"
+          grep -q '"reorganization_required": true' "$PLAN"
+          grep -q '"verified": true' "$PLAN"
+
+          echo "4. Verificando plano formalmente..."
+          "$BIN" verify --plan "$PLAN"
+
+          PLAN_HASH="$(grep -oE '"plan_hash": "[0-9a-f]{64}"' "$PLAN" | head -n1 | cut -d'"' -f4)"
+          test -n "$PLAN_HASH"
+          echo "Plan hash: ${PLAN_HASH}"
+
+          echo "5. Aplicando plano com --confirm-hash..."
+          "$BIN" apply \
+            --plan "$PLAN" \
+            --image "$IMG" \
+            --journal "$JOURNAL" \
+            --confirm-hash "$PLAN_HASH" > "${WORKDIR}/apply.json"
+          grep -q '"completed": true' "${WORKDIR}/apply.json"
+          test -f "$JOURNAL"
+
+          echo "6. Re-inspecionando imagem após commit..."
+          "$BIN" inspect --image "$IMG" --json > "${WORKDIR}/after.json"
+          grep -q '"table_type": "gpt"' "${WORKDIR}/after.json"
+          "$BIN" inspect --image "$IMG"
+
+      - name: Upload Windows artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: PartitionManual-windows-amd64
+          path: dist/PartitionManual.exe

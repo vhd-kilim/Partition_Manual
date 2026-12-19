@@ -1,0 +1,7 @@
+build/
+*.exe
+*.img
+*.raw
+*.journal.json
+*.tmp
+.DS_Store

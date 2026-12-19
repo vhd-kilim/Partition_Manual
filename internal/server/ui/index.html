@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Partition Manual — Reorganização Inteligente de Partições</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none'%3E%3Crect x='2' y='5' width='24' height='18' rx='3.5' fill='%23FFFFFF' stroke='%230067C0' stroke-width='2'/%3E%3Cline x1='9' y1='6' x2='9' y2='22' stroke='%230067C0' stroke-width='1.8'/%3E%3Cline x1='18.5' y1='6' x2='18.5' y2='22' stroke='%230067C0' stroke-width='1.8'/%3E%3Crect x='4' y='16' width='3.5' height='4' rx='1' fill='%230067C0'/%3E%3Crect x='11' y='16' width='5.5' height='4' rx='1' fill='%23D9531E'/%3E%3Crect x='20.5' y='16' width='3.5' height='4' rx='1' fill='%230F766E'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header id="app-header" class="app-header">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect x="2" y="5" width="24" height="18" rx="3.5" stroke="currentColor" stroke-width="2"/>
+            <line x1="9" y1="6" x2="9" y2="22" stroke="currentColor" stroke-width="1.8"/>
+            <line x1="18.5" y1="6" x2="18.5" y2="22" stroke="currentColor" stroke-width="1.8"/>
+            <rect x="4" y="16" width="3.5" height="4" rx="1" fill="#0067C0"/>
+            <rect x="11" y="16" width="5.5" height="4" rx="1" fill="#D9531E"/>
+            <rect x="20.5" y="16" width="3.5" height="4" rx="1" fill="#0F766E"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>Partition Manual</h1>
+          <p class="brand-subtitle">HDD &middot; SATA SSD &middot; NVMe SSD</p>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <div class="status-cluster">
+          <span id="mode-badge" class="mode-badge mode-simulation">Simulação</span>
+          <span id="admin-status" class="admin-status">Usuário padrão</span>
+          <button id="btn-elevate" type="button" class="btn btn-secondary btn-sm hidden">
+            Reiniciar como Admin (UAC)
+          </button>
+        </div>
+
+        <div class="scenario-cluster">
+          <label for="scenario-select" class="sr-only">Selecionar cenário</label>
+          <select id="scenario-select" class="select-control" title="Carregar cenário de teste">
+            <option value="dualboot-win11-ubuntu">Dual-Boot Win11 + Ubuntu</option>
+            <option value="dual-windows-10-11">Dual Windows 10 + 11</option>
+            <option value="fragmented-nvme-4kn">NVMe 4Kn Fragmentado</option>
+            <option value="win-right-of-linux">Windows à Direita do Linux</option>
+          </select>
+          <button id="btn-create-image" type="button" class="btn btn-outline btn-sm">
+            Criar Imagem Real (.img)
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <div id="auth-banner" class="alert alert-danger hidden" role="alert">
+        <strong>Sessão não autenticada.</strong>
+        <span id="auth-banner-text">
+          Token ausente ou inválido. Abra exatamente a URL com <code>?token=...</code> exibida no terminal pelo comando <code>partition-manual gui</code>.
+        </span>
+      </div>
+
+      <div id="image-path-bar" class="image-path-bar hidden">
+        <span class="image-path-label">Imagem ativa:</span>
+        <code id="image-path-value" class="mono"></code>
+      </div>
+
+      <section aria-labelledby="disk-selector-title" class="section-block">
+        <div class="section-head">
+          <h2 id="disk-selector-title" class="section-title">Discos Disponíveis</h2>
+          <span id="env-summary" class="section-meta mono"></span>
+        </div>
+        <div id="disk-selector" class="disk-selector" role="list"></div>
+      </section>
+
+      <section aria-labelledby="current-map-title" class="card section-block">
+        <div class="card-head">
+          <div>
+            <h2 id="current-map-title" class="card-title">Mapa do Disco &mdash; Estado Atual</h2>
+            <p id="current-disk-subtitle" class="card-subtitle">Clique em uma partição para selecioná-la rapidamente no painel de operações.</p>
+          </div>
+          <div id="current-disk-health" class="health-summary"></div>
+        </div>
+
+        <div id="current-disk-map" class="disk-map" aria-label="Mapa proporcional de partições do disco atual"></div>
+        <div id="current-disk-legend" class="map-legend"></div>
+      </section>
+
+      <section id="workbench" aria-labelledby="workbench-title" class="card section-block">
+        <div class="workbench-head">
+          <h2 id="workbench-title" class="card-title">Planejamento de Operações</h2>
+          <div class="tab-bar" role="tablist" aria-label="Modo de operação">
+            <button id="tab-transfer" type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="panel-transfer">
+              Transferir Espaço entre SOs
+            </button>
+            <button id="tab-resize" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-resize">
+              Redimensionar Partição
+            </button>
+            <button id="tab-compact" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-compact">
+              Compactar &amp; Alinhar SSD
+            </button>
+          </div>
+        </div>
+
+        <div id="panel-transfer" class="tab-panel active" role="tabpanel" aria-labelledby="tab-transfer">
+          <div class="form-grid transfer-grid">
+            <div class="field-group">
+              <label for="transfer-source" class="field-label">Partição de Origem (ceder espaço)</label>
+              <select id="transfer-source" class="select-control full"></select>
+              <span id="transfer-source-hint" class="field-hint"></span>
+            </div>
+
+            <div class="field-group">
+              <label for="transfer-target" class="field-label">Partição de Destino (receber espaço)</label>
+              <select id="transfer-target" class="select-control full"></select>
+              <span id="transfer-target-hint" class="field-hint"></span>
+            </div>
+
+            <div class="field-group field-span-2">
+              <div class="slider-header">
+                <label for="transfer-slider" class="field-label">Quantidade a transferir</label>
+                <div class="number-unit-wrap">
+                  <input id="transfer-amount-gb" type="number" class="number-control mono" min="1" step="1" value="40">
+                  <span id="transfer-unit-label" class="unit-tag">GiB</span>
+                </div>
+              </div>
+              <input id="transfer-slider" type="range" class="range-control" min="1" max="120" step="1" value="40">
+              <div class="slider-bounds">
+                <span id="transfer-min-label" class="mono">1 GiB</span>
+                <div id="transfer-presets" class="preset-group"></div>
+                <span id="transfer-max-label" class="mono">120 GiB</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="options-row">
+            <label class="checkbox-label" for="transfer-use-free">
+              <input id="transfer-use-free" type="checkbox" checked>
+              <span>Aproveitar espaço não alocado existente primeiro</span>
+            </label>
+            <label class="checkbox-label" for="transfer-allow-system">
+              <input id="transfer-allow-system" type="checkbox" checked>
+              <span>Permitir mover partições de sistema (WinRE/EFI)</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="panel-resize" class="tab-panel" role="tabpanel" aria-labelledby="tab-resize">
+          <div class="form-grid resize-grid">
+            <div class="field-group">
+              <label for="resize-partition" class="field-label">Partição</label>
+              <select id="resize-partition" class="select-control full"></select>
+              <span id="resize-partition-hint" class="field-hint"></span>
+            </div>
+
+            <div class="field-group">
+              <div class="slider-header">
+                <label for="resize-slider" class="field-label">Novo tamanho desejado</label>
+                <div class="number-unit-wrap">
+                  <input id="resize-size-input" type="number" class="number-control mono" min="1" step="1" value="100">
+                  <span id="resize-unit-label" class="unit-tag">GiB</span>
+                </div>
+              </div>
+              <input id="resize-slider" type="range" class="range-control" min="1" max="500" step="1" value="100">
+              <div class="slider-bounds">
+                <span id="resize-min-label" class="mono">Mínimo seguro</span>
+                <span id="resize-max-label" class="mono">Máximo disponível</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="options-row">
+            <label class="checkbox-label" for="resize-allow-system">
+              <input id="resize-allow-system" type="checkbox" checked>
+              <span>Permitir mover partições de sistema (WinRE/EFI)</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="panel-compact" class="tab-panel" role="tabpanel" aria-labelledby="tab-compact">
+          <div class="form-grid compact-grid">
+            <div class="field-group">
+              <label for="compact-after" class="field-label">Concentrar espaço livre após (opcional)</label>
+              <select id="compact-after" class="select-control full">
+                <option value="">Otimizar automaticamente (menor cópia de dados)</option>
+              </select>
+              <span class="field-hint">Mantém a ordem relativa de todas as partições e agrupa lacunas fragmentadas.</span>
+            </div>
+
+            <div class="compact-actions">
+              <button id="btn-plan-compact" type="button" class="btn btn-primary">
+                Gerar Plano de Compactação
+              </button>
+            </div>
+          </div>
+
+          <div class="options-row">
+            <label class="checkbox-label" for="compact-realign">
+              <input id="compact-realign" type="checkbox" checked>
+              <span>Realinhar todas as partições para 1 MiB (SSD/4Kn)</span>
+            </label>
+            <label class="checkbox-label" for="compact-allow-system">
+              <input id="compact-allow-system" type="checkbox" checked>
+              <span>Permitir mover partições de sistema (WinRE/EFI)</span>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <section id="plan-panel" aria-labelledby="plan-title" class="card section-block">
+        <div class="card-head plan-head">
+          <div>
+            <h2 id="plan-title" class="card-title">Prévia Antes vs. Depois &amp; Plano Verificado</h2>
+            <p id="plan-goal" class="card-subtitle">Ajuste os controles acima para gerar um plano automaticamente.</p>
+          </div>
+          <div class="plan-head-badges">
+            <span id="plan-verified-badge" class="status-pill status-neutral">Aguardando plano</span>
+            <span id="plan-hash-badge" class="hash-tag mono hidden" title="SHA-256 do plano verificado"></span>
+          </div>
+        </div>
+
+        <div id="plan-error" class="alert alert-danger hidden" role="alert"></div>
+
+        <div id="reorg-banner" class="alert alert-warning hidden" role="status">
+          <div class="alert-title">Mal espaçamento detectado &mdash; Reorganização automática planejada</div>
+          <ul id="reorg-reasons" class="alert-list"></ul>
+        </div>
+
+        <div id="offline-banner" class="alert alert-amber hidden" role="status">
+          <div class="alert-title">Execução offline Pré-OS (WinPE) necessária</div>
+          <p class="alert-body">
+            O início da partição do sistema operacional ativo precisa ser movido. Em um disco físico Windows em execução, esta operação deve ser executada a partir de mídia de recuperação/WinPE ou ambiente offline. No modo simulação ou imagem <code>.img</code>, você pode testar o plano confirmando o aviso ao aplicar.
+          </p>
+        </div>
+
+        <div class="compare-maps">
+          <div class="compare-row">
+            <div class="compare-label">Antes</div>
+            <div id="map-before" class="disk-map disk-map-compact" aria-label="Layout antes das alterações"></div>
+          </div>
+          <div class="compare-row">
+            <div class="compare-label">Depois</div>
+            <div id="map-after" class="disk-map disk-map-compact" aria-label="Layout depois das alterações"></div>
+          </div>
+        </div>
+
+        <div id="plan-metrics" class="metrics-strip">
+          <div class="metric-item">
+            <span class="metric-label">Dados a mover</span>
+            <span id="metric-copy" class="metric-value mono">&mdash;</span>
+          </div>
+          <div class="metric-item">
+            <span class="metric-label">Escrita estimada no SSD</span>
+            <span id="metric-ssd-write" class="metric-value mono">&mdash;</span>
+          </div>
+          <div class="metric-item">
+            <span class="metric-label">TRIM pós-execução</span>
+            <span id="metric-trim" class="metric-value">&mdash;</span>
+          </div>
+          <div class="metric-item">
+            <span class="metric-label">Tempo estimado</span>
+            <span id="metric-duration" class="metric-value mono">&mdash;</span>
+          </div>
+          <div class="metric-item">
+            <span class="metric-label">Alinhamento</span>
+            <span id="metric-align" class="metric-value">&mdash;</span>
+          </div>
+        </div>
+
+        <div class="subsection">
+          <h3 class="subsection-title">Etapas do Plano (Ordem Segura contra Sobreposição)</h3>
+          <div class="table-wrap">
+            <table id="operations-list" class="data-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Tipo</th>
+                  <th>Partição</th>
+                  <th>Direção da Cópia</th>
+                  <th>LBA Antigo &rarr; Novo</th>
+                  <th>Motivo</th>
+                </tr>
+              </thead>
+              <tbody id="operations-tbody">
+                <tr>
+                  <td colspan="6" class="empty-cell">Nenhuma operação planejada ainda.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="checks-notes-grid">
+          <div class="subsection">
+            <h3 class="subsection-title">Verificações Formais de Segurança</h3>
+            <ul id="safety-checks" class="checks-list"></ul>
+          </div>
+          <div class="subsection">
+            <h3 class="subsection-title">Avisos &amp; Notas de Bootloader</h3>
+            <ul id="plan-notes" class="notes-list"></ul>
+          </div>
+        </div>
+
+        <div class="plan-actions">
+          <button id="btn-export-plan" type="button" class="btn btn-secondary" disabled>
+            Exportar Plano JSON
+          </button>
+          <button id="btn-apply" type="button" class="btn btn-primary" disabled>
+            Aplicar Alterações
+          </button>
+        </div>
+
+        <div id="progress-panel" class="progress-panel hidden" aria-live="polite">
+          <div class="progress-head">
+            <strong id="progress-title">Aplicando alterações...</strong>
+            <span id="progress-percent" class="mono">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="progress-bar" class="progress-fill"></div>
+          </div>
+          <div class="progress-meta">
+            <span id="progress-message">Iniciando...</span>
+            <span id="progress-stats" class="mono"></span>
+          </div>
+        </div>
+      </section>
+
+      <section id="audit-section" aria-labelledby="audit-title" class="card section-block">
+        <div class="card-head">
+          <div>
+            <h2 id="audit-title" class="card-title">Tabela Técnica &amp; Auditoria Estruturada para IA</h2>
+            <p class="card-subtitle">Metadados completos de geometria LBA, sistemas de arquivos, alinhamento e GUIDs.</p>
+          </div>
+          <div class="audit-actions">
+            <button id="btn-copy-audit" type="button" class="btn btn-secondary btn-sm">
+              Copiar JSON para IA
+            </button>
+            <button id="btn-toggle-audit" type="button" class="btn btn-outline btn-sm" aria-expanded="false" aria-controls="audit-json-panel">
+              Ver JSON de Auditoria
+            </button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table id="partition-table" class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Nome / Letra</th>
+                <th>Função / SO</th>
+                <th>FS</th>
+                <th>Início / Fim LBA</th>
+                <th>Tamanho</th>
+                <th>Usado</th>
+                <th>Alinhamento</th>
+                <th>GUID / Tipo</th>
+              </tr>
+            </thead>
+            <tbody id="partition-tbody"></tbody>
+          </table>
+        </div>
+
+        <div id="audit-json-panel" class="audit-json-panel hidden">
+          <pre id="audit-json-pre" class="json-pre mono">Carregando relatório...</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="confirm-modal-title" class="modal-title">Confirmar Aplicação do Plano</h2>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-summary" class="modal-summary"></p>
+        <div id="confirm-mode-warning" class="alert alert-warning"></div>
+
+        <label id="confirm-offline-wrap" class="checkbox-label modal-check hidden" for="confirm-offline-check">
+          <input id="confirm-offline-check" type="checkbox">
+          <span>Entendo que o plano exige modo offline Pré-OS (WinPE) em discos físicos reais e autorizo prosseguir neste ambiente.</span>
+        </label>
+
+        <div id="confirm-physical-wrap" class="field-group modal-field hidden">
+          <label for="confirm-input" class="field-label">
+            Para modificar o disco físico real, digite <strong class="mono">CONFIRMAR</strong> abaixo:
+          </label>
+          <input id="confirm-input" type="text" class="text-control mono" autocomplete="off" placeholder="CONFIRMAR">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-modal-cancel" type="button" class="btn btn-secondary">Cancelar</button>
+        <button id="btn-modal-confirm" type="button" class="btn btn-primary">Confirmar e Executar</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="disk-tooltip" class="disk-tooltip hidden" role="tooltip"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

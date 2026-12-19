@@ -1,0 +1,106 @@
+# Partition Manual
+
+Gerenciador e reorganizador seguro de partições em Go puro (**zero dependências externas**, Go 1.24) com foco em **HDD, SATA SSD e NVMe SSD**, cenários de **dual-boot (Windows + Linux / Windows 10 + Windows 11)**, verificação formal independente e recuperação atômica por journal.
+
+> **Aviso de segurança:** Alterações diretas em discos físicos (`\\.\PhysicalDriveN`) envolvem risco inerente de perda de dados em caso de falha de energia, hardware defeituoso ou uso incorreto. **Sempre faça backup completo dos dados importantes antes de modificar discos físicos.**
+
+## Principais Recursos
+
+- **Reorganização inteligente com otimização de TBW (SSD):** Planejador por programação dinâmica ($O(n^2)$) que encontra a alocação válida que **minimiza bytes movidos** (e portanto desgaste de escrita TBW em SATA SSD e NVMe SSD), mantendo partições críticas (como `EFI` e `MSR`) estacionárias sempre que possível.
+- **Alinhamento de 1 MiB e suporte a 4Kn:** Todas as partições movidas ou redimensionadas são alinhadas ao múltiplo ótimo (`1 MiB` e ao menos um setor físico completo), suportando discos **512n, 512e e 4Kn nativos**.
+- **TRIM/UNMAP pós-commit seguro:** Faixas liberadas são agendadas para TRIM (`IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES`) **somente após** o commit da tabela GPT/MBR e validação formal de que não sobrepõem nenhuma partição final nem metadados da tabela.
+- **Dual-boot sem travamentos:** Detecta e lida explicitamente com partições intermediárias bloqueadoras (ex.: `WinRE` entre `Windows 11` e `Ubuntu`), classificando automaticamente `online` vs `offline_preos_required` (quando o início do Windows ativo precisaria ser movido).
+- **Verificação formal independente (8 invariantes):** Re-simula cada etapa do plano antes de emitir o `plan_hash` SHA-256 (`NO_OVERLAP`, `IN_BOUNDS`, `COPY_DIRECTION`, `MIN_SIZE`, `SSD_ALIGNMENT`, `EXACT_POST_STATE`, `TRIM_SAFETY`, `ORDER_PRESERVED`).
+- **Execução segura com journal atômico:** Salva backup binário da tabela GPT/MBR primária e secundária antes de qualquer escrita, grava checkpoints atômicos (`.tmp` → `fsync` → `rename`) e permite retomar operações interrompidas ou restaurar a tabela original.
+- **Interface web local embutida + CLI completa:** Servidor loopback em `127.0.0.1` protegido por token aleatório de 32 bytes e checagem de `Origin`, além de subcomandos CLI roteirizáveis para inspeção, planejamento, verificação, aplicação, recuperação e testes E2E.
+
+## Modos de Operação
+
+| Modo | Plataforma | Como usar | Escreve em disco físico? |
+| :--- | :--- | :--- | :--- |
+| **Simulação (Demo)** | Windows / Linux / macOS | `partition-manual gui --demo` ou `--scenario <nome>` | Não (em memória) |
+| **Imagem Real (`.img`/`.raw`)** | Windows / Linux / macOS | `--image caminho/disco.img` | Não (apenas no arquivo `.img`) |
+| **Disco Físico Win32** | Windows 10/11 (Admin/UAC) | `partition-manual gui` ou `--disk N` | **Sim** (mediante confirmação) |
+
+### Cenários incluídos (`--scenario`)
+
+- `dualboot-win11-ubuntu`: NVMe 512 GiB (demo) / 64 MiB (`.img`) — `EFI`, `MSR`, `Windows 11`, `WinRE`, `Ubuntu` (ext4), `Swap`.
+- `dual-windows-10-11`: SATA SSD 512 GiB (demo) / 64 MiB (`.img`) — `EFI`, `MSR`, `Windows 10`, `Dados`, `Windows 11`, `WinRE`.
+- `fragmented-nvme-4kn`: NVMe 4Kn 1 TiB (demo) / 64 MiB (`.img`) — 3 lacunas dispersas e partição `Data` alinhada apenas em 4 KiB (para teste de compactação e realinhamento a 1 MiB).
+- `win-right-of-linux`: NVMe 512 GiB (demo) / 64 MiB (`.img`) — `Ubuntu` à esquerda de `Windows 11` ativo (demonstra detecção de `offline_preos_required`).
+
+## Fluxos Dual-Boot Suportados
+
+1. **Windows 11 → Ubuntu (atravessando WinRE):** Reduz `Windows 11` (no lugar), desloca `WinRE` para a esquerda (`CopyForward`), desloca o início do `Ubuntu` para a esquerda e expande o `Ubuntu` — mantendo o `Windows 11` ativo online (seu início não muda).
+2. **Ubuntu → Windows 11 (atravessando WinRE):** Reduz `Ubuntu` (ou aproveita espaço livre existente), desloca `WinRE` para a direita (`CopyBackward` se houver auto-sobreposição) e expande `Windows 11`.
+3. **Windows à direita do Linux:** Quando transferir espaço exigiria mover o **início** do Windows ativo, o planejador classifica o plano como `offline_preos_required` e o motor bloqueia a execução online sem `--allow-offline`.
+4. **Compactação e realinhamento 4Kn:** Reúne lacunas dispersas e realinha partições para múltiplos de `1 MiB` com mínimo movimento de bytes.
+
+> **Nota sobre ext2/ext3/ext4:** No Windows, o redimensionamento de partições Linux utiliza o helper integrado via **WSL2** (`e2fsck` + `resize2fs`) quando disponível (`wsl.exe --mount --bare`). Veja os pré-requisitos e limitações em [SAFETY.md](SAFETY.md).
+
+## Compilação e Execução
+
+Requer apenas **Go 1.24** (zero dependências externas).
+
+```bash
+# Verificar código e rodar todos os testes (com race detector)
+make vet
+make test-race
+
+# Compilar para Windows (x64)
+make build-windows
+# Saída: dist/PartitionManual.exe
+
+# Compilar para Linux (x64)
+make build-linux
+# Saída: dist/partition-manual
+
+# Ou executar toda a bateria (vet + test-race + builds)
+make verify-all
+```
+
+> No Windows, `cmd/partition-manual/app.manifest` define DPI `PerMonitorV2`, compatibilidade Windows 10/11 e `requestedExecutionLevel="asInvoker"` (permitindo abrir a UI sem UAC e elevar sob demanda pelo botão integrado). Opcionalmente, ferramentas externas como `rsrc` ou `windres` podem embutir o manifesto em um arquivo `.syso` antes do build.
+
+## Uso Rápido pela CLI
+
+```bash
+# Iniciar interface gráfica local (modo simulação)
+./dist/partition-manual gui --demo
+
+# Gerar uma imagem GPT real de 64 MiB para testes seguros
+./dist/partition-manual create-test-image --scenario dualboot-win11-ubuntu --out test.img
+
+# Inspecionar layout, alinhamento e diagnóstico de espaçamento
+./dist/partition-manual inspect --image test.img
+
+# Planejar transferência de 6 MiB de Windows 11 (p3) para Ubuntu (p5) atravessando WinRE (p4)
+./dist/partition-manual plan transfer \
+  --image test.img \
+  --source p3 \
+  --target p5 \
+  --amount-mb 6 \
+  --allow-system=true \
+  --out plan.json
+
+# Verificar formalmente o plano e seu hash SHA-256
+./dist/partition-manual verify --plan plan.json
+
+# Aplicar o plano na imagem (exige o hash exato do plano)
+./dist/partition-manual apply \
+  --plan plan.json \
+  --image test.img \
+  --journal test.img.journal.json \
+  --confirm-hash <PLAN_HASH>
+
+# Recuperação: retomar do journal OU restaurar backup original GPT/MBR
+./dist/partition-manual recover --journal test.img.journal.json --image test.img
+./dist/partition-manual recover --journal test.img.journal.json --image test.img --restore-backup
+```
+
+> Nota: ao criar uma imagem com `create-test-image`, os IDs retornados no JSON de criação usam nomes semânticos (`p-win11`, `p-winre`, `p-ubuntu`). Ao reabrir o arquivo binário com `--image`, `table.ReadDiskLayout` lê diretamente da tabela GPT/MBR e atribui IDs posicionais (`p1`..`pN`, ex.: `p3` = Windows 11, `p4` = WinRE, `p5` = Ubuntu). Use `inspect --image` para confirmar os IDs exatos antes de planejar.
+
+## Documentação Adicional
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Arquitetura de pacotes, algoritmo DP, agendamento sem colisão, GPT/MBR, journal, Win32 e modelo de segurança.
+- [SAFETY.md](SAFETY.md) — Regras online vs offline Pre-OS, NTFS em 2 fases, WSL2 ext2/3/4, limitações (LUKS/BitLocker/MBR estendida), TRIM e procedimentos de recuperação.
+- [AI_VERIFICATION_GUIDE.md](AI_VERIFICATION_GUIDE.md) — Checklist reproduzível e schema de auditoria (`/api/audit`) para verificação automatizada do repositório.

@@ -4,6 +4,21 @@ Gerenciador e reorganizador seguro de partições em Go puro (**zero dependênci
 
 > **Aviso de segurança:** Alterações diretas em discos físicos (`\\.\PhysicalDriveN`) envolvem risco inerente de perda de dados em caso de falha de energia, hardware defeituoso ou uso incorreto. **Sempre faça backup completo dos dados importantes antes de modificar discos físicos.**
 
+## Download Direto (Windows — sem compilar)
+
+Não é necessário instalar Go nem compilar nada para usar no Windows:
+
+1. Acesse a página de [Releases](https://github.com/vhd-kilim/Partition_Manual/releases/latest).
+2. Baixe o pacote pronto:
+   - **`PartitionManual-v1.0.0-windows-amd64.zip`** — recomendado (Windows 10/11 64-bit).
+   - **`PartitionManual-v1.0.0-windows-386.zip`** — sistemas Windows 32-bit.
+3. Extraia o arquivo `.zip` em qualquer pasta.
+4. Dê duplo clique em **`PartitionManual.exe`** (ou em **`Abrir-Modo-Simulacao.bat`** para explorar com segurança em modo simulação).
+5. *(Opcional)* Verifique a integridade do download usando `SHA256SUMS.txt`:
+   ```powershell
+   certutil -hashfile PartitionManual-v1.0.0-windows-amd64.zip SHA256
+   ```
+
 ## Principais Recursos
 
 - **Reorganização inteligente com otimização de TBW (SSD):** Planejador por programação dinâmica ($O(n^2)$) que encontra a alocação válida que **minimiza bytes movidos** (e portanto desgaste de escrita TBW em SATA SSD e NVMe SSD), mantendo partições críticas (como `EFI` e `MSR`) estacionárias sempre que possível.

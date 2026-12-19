@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Build & Publish Windows Release ZIPs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Verify tests
+        run: go test -race -count=1 ./...
+
+      - name: Build and package Windows ZIPs (amd64 + 386)
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "Tag must start with 'v' (e.g. v1.0.1), got: $TAG"; exit 1 ;;
+          esac
+
+          STAGE="$(mktemp -d)"
+          DIST="${STAGE}/dist"
+          mkdir -p "$DIST"
+
+          for ARCH in amd64 386; do
+            PKG_DIR="${STAGE}/${ARCH}/PartitionManual"
+            mkdir -p "$PKG_DIR"
+
+            GOOS=windows GOARCH="$ARCH" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
+              -o "${PKG_DIR}/PartitionManual.exe" ./cmd/partition-manual
+
+            cp cmd/partition-manual/app.manifest "${PKG_DIR}/PartitionManual.exe.manifest"
+            cp README.md SAFETY.md AI_VERIFICATION_GUIDE.md "${PKG_DIR}/"
+            printf '@echo off\r\ntitle Partition Manual - Modo Simulacao\r\n"%%~dp0PartitionManual.exe" gui --demo\r\n' \
+              > "${PKG_DIR}/Abrir-Modo-Simulacao.bat"
+
+            (cd "${STAGE}/${ARCH}" && zip -r -9 "${DIST}/PartitionManual-${TAG}-windows-${ARCH}.zip" PartitionManual)
+          done
+
+          (cd "$DIST" && sha256sum "PartitionManual-${TAG}-windows-amd64.zip" "PartitionManual-${TAG}-windows-386.zip" > SHA256SUMS.txt)
+          ls -lh "$DIST"
+          echo "DIST_DIR=$DIST" >> "$GITHUB_ENV"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber \
+              "${DIST_DIR}/PartitionManual-${TAG}-windows-amd64.zip" \
+              "${DIST_DIR}/PartitionManual-${TAG}-windows-386.zip" \
+              "${DIST_DIR}/SHA256SUMS.txt"
+          else
+            gh release create "$TAG" --generate-notes \
+              --title "Partition Manual ${TAG} (Windows)" \
+              "${DIST_DIR}/PartitionManual-${TAG}-windows-amd64.zip" \
+              "${DIST_DIR}/PartitionManual-${TAG}-windows-386.zip" \
+              "${DIST_DIR}/SHA256SUMS.txt"
+          fi

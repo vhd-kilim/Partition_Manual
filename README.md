@@ -10,13 +10,13 @@ Não é necessário instalar Go nem compilar nada para usar no Windows:
 
 1. Acesse a página de [Releases](https://github.com/vhd-kilim/Partition_Manual/releases/latest).
 2. Baixe o pacote pronto:
-   - **`PartitionManual-v1.1.0-windows-amd64.zip`** — recomendado (Windows 10/11 64-bit).
-   - **`PartitionManual-v1.1.0-windows-386.zip`** — sistemas Windows 32-bit.
+   - **`PartitionManual-v1.1.1-windows-amd64.zip`** — recomendado (Windows 10/11 64-bit).
+   - **`PartitionManual-v1.1.1-windows-386.zip`** — sistemas Windows 32-bit.
 3. Extraia o arquivo `.zip` em qualquer pasta.
 4. Dê duplo clique em **`PartitionManual.exe`**. O programa pede permissão de administrador (aviso do Windows/UAC) e abre a interface no navegador já mostrando os discos do computador.
 5. *(Opcional)* Verifique a integridade do download usando `SHA256SUMS.txt`:
    ```powershell
-   certutil -hashfile PartitionManual-v1.1.0-windows-amd64.zip SHA256
+   certutil -hashfile PartitionManual-v1.1.1-windows-amd64.zip SHA256
    ```
 
 Não é preciso WSL, Linux nem nenhum outro programa instalado: tudo é feito com as APIs nativas do Windows.

@@ -57,7 +57,7 @@
   const state = {
     token: new URLSearchParams(window.location.search).get('token') || '',
     status: null,
-    mode: 'simulation',
+    mode: 'physical',
     disks: [],
     activeDiskId: '',
     activeTab: 'transfer',
@@ -220,7 +220,9 @@
     }
     if (!resp.ok) {
       const msg = (data && data.error) || `Erro HTTP ${resp.status}`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = resp.status;
+      throw err;
     }
     return data;
   }
@@ -232,33 +234,53 @@
     state.mode = st.mode || state.mode;
     const badge = el('mode-badge');
     badge.className = 'mode-badge';
-    if (state.mode === 'physical') {
-      badge.classList.add('mode-physical');
-      badge.textContent = 'Disco Físico';
-    } else if (state.mode === 'image') {
+    if (state.mode === 'image') {
       badge.classList.add('mode-image');
-      badge.textContent = 'Imagem .img';
+      badge.textContent = 'Arquivo de imagem';
     } else {
-      badge.classList.add('mode-simulation');
-      badge.textContent = 'Simulação';
+      badge.classList.add('mode-physical');
+      badge.textContent = 'Discos do computador';
     }
+    badge.classList.toggle('hidden', state.mode !== 'image' && state.mode !== 'physical');
 
     const adminEl = el('admin-status');
-    adminEl.textContent = st.is_admin ? 'Administrador' : 'Usuário padrão';
-
-    const btnElevate = el('btn-elevate');
-    if (st.windows_supported && !st.is_admin) {
-      btnElevate.classList.remove('hidden');
+    if (state.mode === 'image' || state.mode === 'unsupported') {
+      adminEl.textContent = '';
     } else {
-      btnElevate.classList.add('hidden');
+      adminEl.textContent = st.is_admin ? 'Administrador' : 'Sem permissão de administrador';
     }
 
-    if (st.active_scenario) {
-      const sel = el('scenario-select');
-      if (Array.from(sel.options).some((o) => o.value === st.active_scenario)) {
-        sel.value = st.active_scenario;
-      }
+    el('btn-refresh-disks').classList.toggle('hidden', state.mode !== 'physical');
+
+    const gate = el('gate-panel');
+    const btnElevate = el('btn-elevate');
+    btnElevate.classList.add('hidden');
+    if (state.mode === 'needs_admin') {
+      el('gate-title').textContent = 'É preciso abrir como administrador';
+      el('gate-text').textContent =
+        'O Partition Manual precisa de permissão de administrador para ler e alterar as partições dos seus discos. ' +
+        'Clique no botão abaixo e aceite o aviso do Windows (UAC). O programa abrirá de novo em uma nova janela.';
+      btnElevate.classList.remove('hidden');
+      gate.classList.remove('hidden');
+    } else if (state.mode === 'unsupported') {
+      el('gate-title').textContent = 'Este programa só funciona no Windows';
+      el('gate-text').textContent =
+        `O Partition Manual altera discos usando as APIs do Windows e não pode ser usado em ${st.os || 'este sistema'}.`;
+      gate.classList.remove('hidden');
+    } else {
+      gate.classList.add('hidden');
     }
+
+    const errEl = el('physical-error');
+    if (st.physical_error) {
+      errEl.textContent = st.physical_error;
+      errEl.classList.remove('hidden');
+    } else {
+      errEl.classList.add('hidden');
+    }
+
+    const hasDisks = state.disks.length > 0;
+    el('workspace').classList.toggle('hidden', !hasDisks && state.mode !== 'physical');
 
     const imgBar = el('image-path-bar');
     if (state.mode === 'image' && st.image_path) {
@@ -276,7 +298,7 @@
     clearNode(container);
 
     if (!state.disks.length) {
-      container.appendChild(makeEl('div', 'card', 'Nenhum disco disponível neste modo.'));
+      container.appendChild(makeEl('div', 'card', state.status && state.status.physical_error ? 'Não foi possível ler os discos. Veja o erro acima e clique em "Atualizar discos".' : 'Nenhum disco encontrado.'));
       return;
     }
 
@@ -587,40 +609,34 @@
     clearNode(cmpSel);
     cmpSel.appendChild(new Option('Otimizar automaticamente (menor cópia de dados)', ''));
 
-    for (const p of parts) {
+    // Only partitions a person would actually want to grow or shrink.
+    // EFI, MSR, recovery and swap stay out of the pickers (the planner still
+    // moves them when needed).
+    const userParts = parts.filter(isUserPartition);
+    const pickable = userParts.length ? userParts : parts;
+    for (const p of pickable) {
       const label = `${partDisplayName(p)} — ${formatBytes(p.size_bytes)}`;
       srcSel.appendChild(new Option(label, p.id));
       dstSel.appendChild(new Option(label, p.id));
       rszSel.appendChild(new Option(label, p.id));
+    }
+    for (const p of parts) {
       cmpSel.appendChild(new Option(`Após ${partDisplayName(p)}`, p.id));
     }
 
-    const byId = (id) => parts.find((p) => p.id === id);
+    const byId = (id) => pickable.find((p) => p.id === id);
 
     if (applySmartDefaults || !byId(prevSrc) || !byId(prevDst) || prevSrc === prevDst) {
-      // Pick meaningful OS pairs for each scenario.
-      let srcPick = null;
-      let dstPick = null;
-      if (disk.id === 'dualboot-win11-ubuntu') {
-        srcPick = byId('p-win11');
-        dstPick = byId('p-ubuntu');
-      } else if (disk.id === 'dual-windows-10-11') {
-        srcPick = byId('p-win10');
-        dstPick = byId('p-win11');
-      } else if (disk.id === 'win-right-of-linux') {
-        srcPick = byId('p-ubuntu');
-        dstPick = byId('p-win11');
-      } else if (disk.id === 'fragmented-nvme-4kn') {
-        srcPick = byId('p-win11');
-        dstPick = byId('p-archive');
-      }
-      if (!srcPick) {
-        srcPick = parts.find((p) => p.is_active_os) || parts.find((p) => p.os_role === 'linux' || p.os_role === 'data') || parts[0];
-      }
-      if (!dstPick) {
-        dstPick = parts.find((p) => p.id !== (srcPick && srcPick.id) && (p.os_role === 'linux' || p.os_role === 'windows_other' || p.os_role === 'data')) ||
-          parts.find((p) => p.id !== (srcPick && srcPick.id));
-      }
+      // Default: take space from the running Windows (or the biggest
+      // partition) and give it to another OS / data partition.
+      const bySizeDesc = pickable.slice().sort((a, b) => b.size_bytes - a.size_bytes);
+      const srcPick = pickable.find((p) => p.is_active_os) || bySizeDesc[0] || null;
+      const others = pickable.filter((p) => !srcPick || p.id !== srcPick.id);
+      const dstPick =
+        others.find((p) => p.os_role === 'linux') ||
+        others.find((p) => p.os_role === 'windows_other') ||
+        others.find((p) => p.os_role === 'data') ||
+        others[0] || null;
       if (srcPick) srcSel.value = srcPick.id;
       if (dstPick) dstSel.value = dstPick.id;
     } else {
@@ -629,7 +645,7 @@
     }
 
     if (applySmartDefaults || !byId(prevRsz)) {
-      const rszPick = byId(srcSel.value) || parts[0];
+      const rszPick = byId(srcSel.value) || pickable[0];
       if (rszPick) rszSel.value = rszPick.id;
     } else {
       rszSel.value = prevRsz;
@@ -641,6 +657,16 @@
 
     syncTransferBounds(applySmartDefaults);
     syncResizeControls(applySmartDefaults);
+  }
+
+  function isUserPartition(p) {
+    const role = p.os_role || 'none';
+    if (role === 'efi' || role === 'msr' || role === 'winre' || role === 'swap') return false;
+    if (role === 'none') {
+      const fs = p.filesystem || 'unknown';
+      return fs !== 'unknown' && fs !== 'unallocated' && fs !== 'linux_swap';
+    }
+    return true;
   }
 
   function safeMinBytesForPartition(p) {
@@ -673,13 +699,7 @@
 
     let val = parseInt(num.value, 10);
     if (resetAmount || !Number.isFinite(val) || val < 1) {
-      val = diskUsesMiB(disk) ? Math.min(6, maxUnits) : Math.min(40, maxUnits);
-      if (disk.id === 'dual-windows-10-11') {
-        val = diskUsesMiB(disk) ? Math.min(4, maxUnits) : Math.min(30, maxUnits);
-      } else if (disk.id === 'win-right-of-linux') {
-        val = diskUsesMiB(disk) ? Math.min(4, maxUnits) : Math.min(30, maxUnits);
-      }
-      val = Math.max(1, val);
+      val = Math.max(1, diskUsesMiB(disk) ? Math.min(4, maxUnits) : Math.min(20, maxUnits));
     } else if (val > maxUnits) {
       val = maxUnits;
     }
@@ -1121,6 +1141,12 @@
   function renderAll(applySmartDefaults = false, autoPlan = true) {
     updateHeader();
     renderDiskSelector();
+    const hasDisk = Boolean(activeDisk());
+    for (const id of ['current-map-section', 'workbench', 'plan-panel', 'audit-section']) {
+      const node = el(id);
+      if (node) node.classList.toggle('hidden', !hasDisk);
+    }
+    if (!hasDisk) return;
     renderCurrentMap();
     populateWorkbenchSelectors(applySmartDefaults);
     renderPartitionTable();
@@ -1138,42 +1164,41 @@
       return;
     }
     try {
-      const [status, disksResp] = await Promise.all([
-        apiFetch('/api/status'),
-        apiFetch('/api/disks'),
-      ]);
-      state.status = status;
-      state.mode = disksResp.mode || status.mode;
-      state.disks = Array.isArray(disksResp.disks) ? disksResp.disks : [];
-      state.activeDiskId = disksResp.active_disk_id || (state.disks[0] && state.disks[0].id) || '';
+      await refreshStatusAndDisks();
       renderAll(true);
     } catch (err) {
       showToast(err.message || 'Falha ao carregar estado inicial.', 'error');
     }
   }
 
-  async function loadScenario(scenario, realImage) {
+  async function refreshStatusAndDisks() {
+    const [status, disksResp] = await Promise.all([
+      apiFetch('/api/status'),
+      apiFetch('/api/disks'),
+    ]);
+    state.status = status;
+    state.mode = disksResp.mode || status.mode;
+    state.disks = Array.isArray(disksResp.disks) ? disksResp.disks : [];
+    if (!state.disks.some((d) => d.id === state.activeDiskId)) {
+      state.activeDiskId = disksResp.active_disk_id || (state.disks[0] && state.disks[0].id) || '';
+    }
+  }
+
+  async function reloadPhysicalDisks() {
     if (state.busy) return;
+    const btn = el('btn-refresh-disks');
+    btn.disabled = true;
     try {
-      const resp = await apiFetch('/api/scenarios/load', {
-        method: 'POST',
-        body: JSON.stringify({ scenario, real_image: realImage }),
-      });
-      state.mode = resp.mode;
-      state.disks = Array.isArray(resp.disks) ? resp.disks : [];
-      state.activeDiskId = (resp.disk && resp.disk.id) || (state.disks[0] && state.disks[0].id) || '';
+      await apiFetch('/api/physical/reload', { method: 'POST' });
+      await refreshStatusAndDisks();
       state.selectedPartitionId = '';
       state.currentPlan = null;
-      state.status = await apiFetch('/api/status');
       renderAll(true);
-      showToast(
-        realImage
-          ? `Imagem real 64 MiB criada para "${scenario}".`
-          : `Cenário "${scenario}" carregado em modo simulação.`,
-        'ok'
-      );
+      showToast('Discos lidos novamente.', 'ok');
     } catch (err) {
-      showToast(err.message || 'Falha ao carregar cenário.', 'error');
+      showToast(err.message || 'Falha ao ler os discos.', 'error');
+    } finally {
+      btn.disabled = false;
     }
   }
 
@@ -1231,12 +1256,10 @@
       `${plan.goal_summary} (${plan.operations.length} etapas, ${formatBytes(plan.total_bytes_to_copy || 0)} a copiar).`;
 
     const warn = el('confirm-mode-warning');
-    if (state.mode === 'physical') {
-      warn.textContent = 'ATENÇÃO: Você está prestes a gravar diretamente no disco físico real. Certifique-se de ter backup atualizado.';
-    } else if (state.mode === 'image') {
-      warn.textContent = 'As operações serão executadas de verdade no arquivo binário .img com journal transacional e releitura GPT/MBR.';
+    if (state.mode === 'image') {
+      warn.textContent = 'As operações serão gravadas no arquivo de imagem aberto, com journal transacional e releitura da tabela de partições.';
     } else {
-      warn.textContent = 'Execução em modo simulação: nenhum disco físico será alterado.';
+      warn.textContent = 'ATENÇÃO: as alterações serão gravadas no disco de verdade. Faça backup dos seus arquivos importantes antes de continuar e não desligue o computador durante a operação.';
     }
 
     const offlineWrap = el('confirm-offline-wrap');
@@ -1300,7 +1323,7 @@
       const resp = await apiFetch('/api/apply', {
         method: 'POST',
         body: JSON.stringify({
-          plan,
+          plan_id: plan.plan_id,
           plan_hash: plan.plan_hash,
           confirm_text: confirmText,
           allow_offline: allowOffline,
@@ -1309,11 +1332,21 @@
       streamJobEvents(resp.job_id);
     } catch (err) {
       state.busy = false;
-      el('btn-apply').disabled = false;
       progPanel.className = 'progress-panel error';
-      el('progress-title').textContent = 'Falha ao iniciar';
+      el('progress-title').textContent = 'Nada foi alterado';
       el('progress-message').textContent = err.message || 'Erro desconhecido';
       showToast(err.message || 'Falha ao aplicar plano.', 'error');
+      if (err.status === 409) {
+        // The plan went stale (disk re-read, program restarted...). Rebuild it
+        // from the current disk so the user can review and apply again.
+        try {
+          await refreshStatusAndDisks();
+        } catch (_) { /* keep the old view */ }
+        state.currentPlan = null;
+        renderAll(false);
+      } else {
+        el('btn-apply').disabled = !(state.currentPlan && state.currentPlan.verified && state.currentPlan.operations.length > 0);
+      }
     }
   }
 
@@ -1353,22 +1386,24 @@
         if (data.error) {
           panel.className = 'progress-panel error';
           el('progress-title').textContent = 'Execução interrompida com erro';
-          el('btn-apply').disabled = !(state.currentPlan && state.currentPlan.verified && state.currentPlan.operations.length > 0);
+          el('progress-message').textContent = data.error;
           showToast(data.error, 'error');
         } else {
           panel.className = 'progress-panel done';
           el('progress-title').textContent = 'Operação concluída';
           showToast(data.message || 'Alterações aplicadas com sucesso.', 'ok');
-          try {
-            const disksResp = await apiFetch('/api/disks');
-            state.disks = Array.isArray(disksResp.disks) ? disksResp.disks : state.disks;
-            state.activeDiskId = disksResp.active_disk_id || state.activeDiskId;
-            state.currentPlan = null;
-            renderAll(true, false);
-            renderPlanIdle('Alterações aplicadas com sucesso. Ajuste os controles acima para planejar uma nova operação.');
-          } catch (refreshErr) {
-            showToast(refreshErr.message || 'Falha ao atualizar layout do disco.', 'error');
-          }
+        }
+        // The server re-reads the disk after every run (success or failure),
+        // so the old plan is gone either way: show the disk as it is now.
+        try {
+          await refreshStatusAndDisks();
+          state.currentPlan = null;
+          renderAll(true, false);
+          renderPlanIdle(data.error
+            ? 'A execução parou com erro. O mapa acima mostra o disco como ele está agora; ajuste os controles para gerar um novo plano.'
+            : 'Alterações aplicadas com sucesso. Ajuste os controles acima para planejar uma nova operação.');
+        } catch (refreshErr) {
+          showToast(refreshErr.message || 'Falha ao atualizar layout do disco.', 'error');
         }
       }
     };
@@ -1384,21 +1419,24 @@
   }
 
   function wireEvents() {
-    el('scenario-select').addEventListener('change', (ev) => {
-      void loadScenario(ev.target.value, false);
-    });
-
-    el('btn-create-image').addEventListener('click', () => {
-      void loadScenario(el('scenario-select').value, true);
-    });
-
     el('btn-elevate').addEventListener('click', async () => {
+      const btn = el('btn-elevate');
+      btn.disabled = true;
       try {
         const resp = await apiFetch('/api/elevate', { method: 'POST' });
-        showToast(resp.message || 'Elevação UAC solicitada.', 'ok');
+        el('gate-title').textContent = 'Reaberto como administrador';
+        el('gate-text').textContent = resp.message || 'O programa foi reaberto como administrador em uma nova janela. Esta janela pode ser fechada.';
+        btn.classList.add('hidden');
       } catch (err) {
-        showToast(err.message || 'Elevação indisponível nesta plataforma.', 'error');
+        btn.disabled = false;
+        showToast(err.message || 'Não foi possível reabrir como administrador.', 'error');
       }
+    });
+
+    el('btn-refresh-disks').addEventListener('click', () => void reloadPhysicalDisks());
+    el('btn-replan').addEventListener('click', () => {
+      state.currentPlan = null;
+      void requestPlan();
     });
 
     el('tab-transfer').addEventListener('click', () => setActiveTab('transfer'));

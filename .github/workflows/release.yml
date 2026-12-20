@@ -51,8 +51,6 @@ jobs:
 
             cp cmd/partition-manual/app.manifest "${PKG_DIR}/PartitionManual.exe.manifest"
             cp README.md SAFETY.md AI_VERIFICATION_GUIDE.md "${PKG_DIR}/"
-            printf '@echo off\r\ntitle Partition Manual - Modo Simulacao\r\n"%%~dp0PartitionManual.exe" gui --demo\r\n' \
-              > "${PKG_DIR}/Abrir-Modo-Simulacao.bat"
 
             (cd "${STAGE}/${ARCH}" && zip -r -9 "${DIST}/PartitionManual-${TAG}-windows-${ARCH}.zip" PartitionManual)
           done

@@ -9,7 +9,7 @@ Este documento detalha as regras de segurança aplicadas pelo **Partition Manual
 | Situação | Classificação | Comportamento do Partition Manual |
 | :--- | :--- | :--- |
 | Reduzir/expandir partição de dados ou mover partição não ativa (ex.: `WinRE`, `Ubuntu` desmontado) mantendo o **início** do Windows ativo fixo | `online` | Permitido diretamente no Windows com elevação de administrador e lock/dismount dos volumes afetados. |
-| Deslocar o **início** (`StartLBA`) da partição ativa do Windows (`IsActiveOS == true`), ex.: `win-right-of-linux` | `offline_preos_required` | **Bloqueado por padrão** pelo motor (`ErrOfflineModeRequired`). Só prossegue se `--allow-offline` for passado explicitamente (destinado a imagens `.img` ou ambiente offline/Pre-OS). |
+| Deslocar o **início** (`StartLBA`) da partição ativa do Windows (`IsActiveOS == true`), ex.: `win-right-of-linux` | `offline_preos_required` | **Recusado** pela interface quando o Windows que está rodando é o do disco (não dá para mover o início do sistema em uso). O motor também bloqueia (`ErrOfflineModeRequired`) sem `--allow-offline`, destinado a arquivos de imagem ou a um ambiente offline (WinPE). |
 | Partições críticas (`EFI`, `MSR`, `WinRE`) | Protegidas | O planejador mantém `EFI` e `MSR` estacionárias por bônus de custo e só permite mover partições protegidas quando `AllowMovingSystemPartitions` está habilitado. |
 
 > Se você mover uma partição **NTFS de boot** ou o **início** do Windows em ambiente offline, o setor oculto do BPB (`HiddenSectors`) é atualizado automaticamente por `UpdateNTFSHiddenSectors`, mas o BCD/GRUB pode ainda exigir reparo dependendo do firmware UEFI e da ordem de boot.
@@ -25,16 +25,14 @@ Observações importantes:
 - Arquivos imóveis do Windows (como `pagefile.sys`, `hiberfil.sys` e pontos de restauração VSS) limitam o quanto uma partição NTFS pode ser reduzida. O tamanho mínimo seguro é consultado via `FSCTL_GET_NTFS_VOLUME_DATA` e `FSCTL_GET_VOLUME_BITMAP`.
 - Mantenha sempre margem de segurança livre na partição de origem (`C:`) para o funcionamento estável do Windows.
 
-## Partições Linux ext2 / ext3 / ext4 via WSL2
+## Partições Linux ext2 / ext3 / ext4
 
-No Windows, o redimensionamento de filesystems `ext2`, `ext3` e `ext4` é feito pelo helper `internal/win32/wsl_windows.go`:
+O programa não usa WSL. O `wsl --mount` não consegue anexar o disco onde o próprio Windows está rodando, e o Windows não tem driver para alterar o conteúdo de um ext4. Por isso:
 
-- Requer **WSL2 instalado** com uma distribuição Linux contendo `e2fsprogs` (`e2fsck` e `resize2fs`).
-- O disco físico é anexado em modo bruto (`wsl.exe --mount \\.\PHYSICALDRIVE<N> --bare`), verificado com `e2fsck -f -y`, redimensionado com `resize2fs` e desmontado automaticamente via `defer`.
-- **Cuidados:**
-  - Não deixe a partição Linux montada no WSL2 ou em uso por hibernação/fast-startup.
-  - Desligue completamente o Linux (sem hibernação) antes de reorganizar a partição pelo Windows.
-  - Em imagens `.img` (`IsSimulated: true`), o motor usa apenas `image-metadata` (não invoca WSL2 nem Win32).
+- **Aumentar uma partição Linux:** o programa aumenta somente a partição na tabela GPT/MBR (o conteúdo não é tocado). Depois, inicie o Linux e rode `sudo resize2fs /dev/<partição>` (ex.: `sudo resize2fs /dev/nvme0n1p5`). Aumentar ext4 com ele montado é seguro. Até lá o Linux funciona normalmente, só sem usar o espaço novo. O plano mostra esse lembrete nas notas.
+- **Mover uma partição Linux:** é feito cópia bit a bit pelo motor (com journal), sem precisar entender o ext4.
+- **Reduzir uma partição Linux:** é **recusado** em disco real. Reduzir ext4 exige reorganizar o sistema de arquivos antes de cortar a partição; faça isso pelo próprio Linux (ex.: pendrive GParted Live) e depois use o espaço livre aqui.
+- **Cuidados:** desligue o Linux por completo (sem hibernação) antes de reorganizar a partição pelo Windows.
 
 ## Limitações Conhecidas
 
@@ -46,7 +44,7 @@ No Windows, o redimensionamento de filesystems `ext2`, `ext3` e `ext4` é feito 
   - A leitura e escrita preservam cadeias EBR válidas (com proteção contra ciclos), mas o planejador **não reorganiza nem redimensiona partições lógicas** dentro de um contêiner estendido MBR (`checkMBRProtected` bloqueia operações em partições estendidas/lógicas). Use GPT sempre que possível em sistemas modernos.
 - **Sistemas de arquivos `Btrfs`, `XFS`, `ReFS`, `exFAT` e `FAT32`:**
   - São detectados corretamente pela sondagem de superbloco/boot sector.
-  - No Windows, apenas **NTFS** (nativo Win32) e **ext2/3/4** (via WSL2) têm suporte completo de redução/expansão automática pelo executor; para `FAT32`/`exFAT`/`ReFS` apenas expansão ou ferramentas externas/offline são aplicáveis conforme suporte do SO.
+  - No Windows, apenas **NTFS** (nativo Win32) tem suporte completo de redução/expansão do sistema de arquivos; ext2/3/4 só é aumentado na tabela (veja acima); para `FAT32`/`exFAT`/`ReFS` apenas expansão ou ferramentas externas/offline são aplicáveis conforme suporte do SO.
 - **Sem criação automática de mídia Pre-OS (WinPE):**
   - O modo `offline_preos_required` informa claramente a necessidade de execução offline, mas não grava nem altera automaticamente um pendrive WinPE/Linux Live.
 
@@ -98,4 +96,4 @@ partition-manual recover --journal caminho.journal.json --image disco.img --rest
 2. Desative suspensão/hibernação temporariamente.
 3. Feche programas e janelas que mantenham arquivos abertos nos volumes envolvidos.
 4. Guarde o arquivo `.journal.json` em **outro disco/unidade** diferente do disco que está sendo reorganizado.
-5. Teste primeiro o fluxo desejado usando `--demo` ou uma imagem `.img` de teste.
+5. Revise o mapa "Antes / Depois" e a lista de etapas do plano antes de clicar em aplicar.

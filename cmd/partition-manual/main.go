@@ -23,7 +23,7 @@ import (
 	"github.com/vhd-kilim/Partition_Manual/internal/win32"
 )
 
-const appVersion = "1.0.0"
+const appVersion = "1.1.0"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -50,8 +50,6 @@ func run(args []string) error {
 		return cmdApply(args[1:])
 	case "recover":
 		return cmdRecover(args[1:])
-	case "create-test-image":
-		return cmdCreateTestImage(args[1:])
 	case "version", "--version", "-v":
 		fmt.Printf("partition-manual v%s\n", appVersion)
 		return nil
@@ -72,24 +70,25 @@ Uso:
   (sem argumentos, inicia o modo "gui")
 
 Subcomandos:
-  gui [--demo] [--scenario NOME] [--image ARQ.img] [--port 0] [--no-browser]
-      Inicia a interface web local em 127.0.0.1 protegida por token e abre o navegador.
+  gui [--port 0] [--no-browser] [--no-elevate]
+      Inicia a interface local (127.0.0.1, protegida por token) com os discos reais do
+      computador. Pede elevação de administrador (UAC) automaticamente.
 
-  inspect [--disk N | --image ARQ.img | --scenario NOME] [--json]
+  inspect [--disk N | --image ARQ.img] [--json]
       Lê a tabela GPT/MBR, mídia (HDD/SSD/NVMe), suporte TRIM, alinhamento 1 MiB,
       lacunas (gaps) e diagnóstico de fragmentação/espaçamento.
 
   plan transfer --source ID --target ID --amount-mb N [--use-existing-free] [--allow-system=true]
-                [--image ARQ.img | --scenario NOME | --disk N] [--out plan.json]
+                [--image ARQ.img | --disk N] [--out plan.json]
       Planeja a transferência de espaço entre duas partições (inclusive com partições
       intermediárias como WinRE), minimizando bytes gravados (TBW) em SSDs via DP.
 
   plan resize --partition ID --size-mb N [--allow-system=true]
-              [--image ARQ.img | --scenario NOME | --disk N] [--out plan.json]
+              [--image ARQ.img | --disk N] [--out plan.json]
       Planeja o redimensionamento de uma partição reorganizando vizinhas se necessário.
 
   plan compact [--after ID] [--realign=true] [--allow-system=true]
-               [--image ARQ.img | --scenario NOME | --disk N] [--out plan.json]
+               [--image ARQ.img | --disk N] [--out plan.json]
       Compacta lacunas não alocadas dispersas e opcionalmente realinha partições a 1 MiB.
 
   verify --plan plan.json
@@ -103,10 +102,6 @@ Subcomandos:
       Restaura o backup original da tabela GPT/MBR (--restore-backup) ou retoma a execução
       a partir do último checkpoint do journal.
 
-  create-test-image --scenario NOME --out teste.img
-      Gera uma imagem GPT real de 64 MiB para testes E2E seguros sem tocar discos físicos.
-      Cenários: dualboot-win11-ubuntu, dual-windows-10-11, fragmented-nvme-4kn, win-right-of-linux
-
   version
       Exibe a versão do programa.
 
@@ -117,21 +112,36 @@ Subcomandos:
 
 func cmdGUI(args []string) error {
 	fs := flag.NewFlagSet("gui", flag.ContinueOnError)
-	demo := fs.Bool("demo", false, "Usar cenários de simulação em memória")
-	scenario := fs.String("scenario", "", "Cenário inicial (demo ou imagem)")
-	imagePath := fs.String("image", "", "Abrir imagem de disco real (.img/.raw)")
+	imagePath := fs.String("image", "", "(desenvolvimento) abrir um arquivo de imagem .img/.raw em vez dos discos reais")
 	port := fs.Int("port", 0, "Porta local em 127.0.0.1 (0 = automática)")
 	noBrowser := fs.Bool("no-browser", false, "Não abrir navegador automaticamente")
+	noElevate := fs.Bool("no-elevate", false, "Não pedir elevação UAC automaticamente ao iniciar")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	// Mexer em partições exige administrador. No Windows, pede a elevação UAC
+	// logo ao abrir; se o usuário aceitar, a nova instância elevada assume e
+	// esta encerra. Se recusar, a interface explica e oferece o modo simulação.
+	if strings.TrimSpace(*imagePath) == "" && !*noElevate && win32.WindowsSupported() && !win32.IsAdmin() {
+		if err := win32.RelaunchElevated(); err == nil {
+			fmt.Fprintln(os.Stdout, "Reabrindo o Partition Manual como administrador...")
+			return nil
+		} else {
+			fmt.Fprintf(os.Stderr, "aviso: elevação UAC não concedida (%v); abrindo sem privilégios de administrador.\n", err)
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	exitCtx, requestExit := context.WithCancel(ctx)
+	defer requestExit()
+
 	srv, err := server.New(server.Options{
 		Port:      *port,
-		Demo:      *demo,
-		Scenario:  *scenario,
 		ImagePath: *imagePath,
 		Version:   appVersion,
+		OnExit:    requestExit,
 	})
 	if err != nil {
 		return fmt.Errorf("falha ao inicializar servidor: %w", err)
@@ -153,9 +163,7 @@ func cmdGUI(args []string) error {
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	<-ctx.Done()
+	<-exitCtx.Done()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -169,13 +177,12 @@ func cmdInspect(args []string) error {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	diskNum := fs.Int("disk", -1, "Número do disco físico Windows (ex.: 0)")
 	imagePath := fs.String("image", "", "Caminho para imagem binária (.img/.raw)")
-	scenario := fs.String("scenario", "", "Nome do cenário de simulação")
 	asJSON := fs.Bool("json", false, "Emitir saída JSON estruturada")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	disk, err := loadTargetDisk(*diskNum, *imagePath, *scenario, true)
+	disk, err := loadTargetDisk(*diskNum, *imagePath)
 	if err != nil {
 		return err
 	}
@@ -220,7 +227,6 @@ func cmdPlanTransfer(args []string) error {
 	allowSystem := fs.Bool("allow-system", true, "Permitir mover partições de sistema protegidas (ex.: WinRE)")
 	diskNum := fs.Int("disk", -1, "Número do disco físico Windows")
 	imagePath := fs.String("image", "", "Caminho para imagem binária (.img/.raw)")
-	scenario := fs.String("scenario", "", "Nome do cenário de simulação")
 	outPath := fs.String("out", "", "Gravar plano JSON neste arquivo")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -234,7 +240,7 @@ func cmdPlanTransfer(args []string) error {
 		return errors.New("--amount-mb deve ser um inteiro positivo válido")
 	}
 
-	disk, err := loadTargetDisk(*diskNum, *imagePath, *scenario, true)
+	disk, err := loadTargetDisk(*diskNum, *imagePath)
 	if err != nil {
 		return err
 	}
@@ -267,7 +273,6 @@ func cmdPlanResize(args []string) error {
 	allowSystem := fs.Bool("allow-system", true, "Permitir mover partições de sistema protegidas (ex.: WinRE)")
 	diskNum := fs.Int("disk", -1, "Número do disco físico Windows")
 	imagePath := fs.String("image", "", "Caminho para imagem binária (.img/.raw)")
-	scenario := fs.String("scenario", "", "Nome do cenário de simulação")
 	outPath := fs.String("out", "", "Gravar plano JSON neste arquivo")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -281,7 +286,7 @@ func cmdPlanResize(args []string) error {
 		return errors.New("--size-mb deve ser um inteiro positivo válido")
 	}
 
-	disk, err := loadTargetDisk(*diskNum, *imagePath, *scenario, true)
+	disk, err := loadTargetDisk(*diskNum, *imagePath)
 	if err != nil {
 		return err
 	}
@@ -309,13 +314,12 @@ func cmdPlanCompact(args []string) error {
 	allowSystem := fs.Bool("allow-system", true, "Permitir mover partições de sistema protegidas (ex.: WinRE)")
 	diskNum := fs.Int("disk", -1, "Número do disco físico Windows")
 	imagePath := fs.String("image", "", "Caminho para imagem binária (.img/.raw)")
-	scenario := fs.String("scenario", "", "Nome do cenário de simulação")
 	outPath := fs.String("out", "", "Gravar plano JSON neste arquivo")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	disk, err := loadTargetDisk(*diskNum, *imagePath, *scenario, true)
+	disk, err := loadTargetDisk(*diskNum, *imagePath)
 	if err != nil {
 		return err
 	}
@@ -516,94 +520,29 @@ func cmdRecover(args []string) error {
 	return writeJSONStdout(res)
 }
 
-func cmdCreateTestImage(args []string) error {
-	fs := flag.NewFlagSet("create-test-image", flag.ContinueOnError)
-	scenario := fs.String("scenario", "dualboot-win11-ubuntu", "Cenário (dualboot-win11-ubuntu, dual-windows-10-11, fragmented-nvme-4kn, win-right-of-linux)")
-	outPath := fs.String("out", "", "Caminho do arquivo .img de saída")
-	if err := fs.Parse(args); err != nil {
-		return err
+func loadTargetDisk(diskNum int, imagePath string) (model.Disk, error) {
+	if diskNum >= 0 && imagePath != "" {
+		return model.Disk{}, errors.New("informe apenas um entre --disk ou --image")
 	}
-	if *outPath == "" {
-		return errors.New("--out é obrigatório")
-	}
-
-	disk, err := engine.CreateTestDiskImage(*outPath, *scenario)
-	if err != nil {
-		return err
-	}
-
-	partIDs := make([]string, 0, len(disk.Partitions))
-	for _, p := range disk.Partitions {
-		partIDs = append(partIDs, p.ID)
-	}
-
-	return writeJSONStdout(struct {
-		Path         string      `json:"path"`
-		Scenario     string      `json:"scenario"`
-		Disk         *model.Disk `json:"disk"`
-		PartitionIDs []string    `json:"partition_ids"`
-		Note         string      `json:"note"`
-	}{
-		Path:         *outPath,
-		Scenario:     *scenario,
-		Disk:         disk,
-		PartitionIDs: partIDs,
-		Note:         "Ao inspecionar/planejar com --image, os IDs lidos diretamente da tabela GPT/MBR são p1..pN.",
-	})
-}
-
-func loadTargetDisk(diskNum int, imagePath, scenario string, allowDefaultDemo bool) (model.Disk, error) {
-	chosen := 0
-	if diskNum >= 0 {
-		chosen++
-	}
-	if imagePath != "" {
-		chosen++
-	}
-	if scenario != "" {
-		chosen++
-	}
-	if chosen > 1 {
-		return model.Disk{}, errors.New("informe apenas um entre --disk, --image ou --scenario")
-	}
-
 	if imagePath != "" {
 		return loadDiskFromImage(imagePath)
 	}
-	if diskNum >= 0 {
-		if !win32.WindowsSupported() {
-			return model.Disk{}, errors.New("acesso direto a disco físico (--disk) está disponível apenas no Windows; use --image ou --scenario")
-		}
-		disks, err := win32.EnumerateDisks()
-		if err != nil {
-			return model.Disk{}, fmt.Errorf("falha ao enumerar discos físicos: %w", err)
-		}
-		for _, d := range disks {
-			if d.DiskNumber == diskNum {
-				return d, nil
-			}
-		}
-		return model.Disk{}, fmt.Errorf("disco físico %d não encontrado", diskNum)
+	if diskNum < 0 {
+		return model.Disk{}, errors.New("informe --disk N (número do disco físico) ou --image ARQ.img")
 	}
-
-	if scenario == "" && !allowDefaultDemo {
-		return model.Disk{}, errors.New("informe --disk, --image ou --scenario")
+	if !win32.WindowsSupported() {
+		return model.Disk{}, errors.New("acesso direto a disco físico (--disk) está disponível apenas no Windows")
 	}
-
-	demos := engine.GetDemoDisks()
-	if scenario == "" {
-		return demos[0], nil
+	disks, err := win32.EnumerateDisks()
+	if err != nil {
+		return model.Disk{}, fmt.Errorf("falha ao enumerar discos físicos: %w", err)
 	}
-	for _, d := range demos {
-		if strings.EqualFold(d.ID, scenario) {
+	for _, d := range disks {
+		if d.DiskNumber == diskNum {
 			return d, nil
 		}
 	}
-	names := make([]string, 0, len(demos))
-	for _, d := range demos {
-		names = append(names, d.ID)
-	}
-	return model.Disk{}, fmt.Errorf("cenário desconhecido %q (válidos: %s)", scenario, strings.Join(names, ", "))
+	return model.Disk{}, fmt.Errorf("disco físico %d não encontrado", diskNum)
 }
 
 func loadDiskFromImage(path string) (model.Disk, error) {

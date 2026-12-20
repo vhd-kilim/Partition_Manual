@@ -73,8 +73,8 @@ jobs:
           JOURNAL="${WORKDIR}/dualboot.img.journal.json"
 
           echo "1. Criando imagem GPT real de 64 MiB (dualboot-win11-ubuntu)..."
-          "$BIN" create-test-image --scenario dualboot-win11-ubuntu --out "$IMG" > "${WORKDIR}/create.json"
-          grep -q '"dualboot-win11-ubuntu"' "${WORKDIR}/create.json"
+          go run ./tools/mkimage -scenario dualboot-win11-ubuntu -out "$IMG"
+          test -s "$IMG"
 
           echo "2. Inspecionando imagem antes da reorganização..."
           "$BIN" inspect --image "$IMG" --json > "${WORKDIR}/before.json"

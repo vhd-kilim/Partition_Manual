@@ -9,9 +9,9 @@ flowchart TD
     CLI["cmd/partition-manual<br/>(CLI, GUI launcher, app.manifest)"]
     SRV["internal/server<br/>(HTTP loopback, token, Origin, UI embutida, SSE)"]
     PLAN["internal/planner<br/>(Diagnóstico, DP O(n²), Agendador, Verificador SHA-256)"]
-    ENG["internal/engine<br/>(Executor, Copier overlap-safe, Journal, Scenarios, FileDevice)"]
+    ENG["internal/engine<br/>(Executor, Copier overlap-safe, Journal, imagens de teste, FileDevice)"]
     TBL["internal/table<br/>(GPT dual-CRC32, MBR/EBR, ProbeFilesystem)"]
-    WIN["internal/win32<br/>(IOCTL/FSCTL, UAC, WSL2 ext2/3/4, stubs não-Windows)"]
+    WIN["internal/win32<br/>(IOCTL/FSCTL, UAC, stubs não-Windows)"]
     MOD["internal/model<br/>(Tipos de domínio, alinhamento, gaps)"]
 
     CLI --> SRV
@@ -44,10 +44,10 @@ flowchart TD
 | `internal/model` | Estruturas imutáveis/serializáveis (`Disk`, `Partition`, `Gap`, `Operation`, `Plan`, `SpacingDiagnosis`, `ProgressEvent`), cálculo de alinhamento (`AlignSectors`, `ComputeAlignment`) e recomputação de lacunas (`RecomputeGaps`). |
 | `internal/table` | Leitura e escrita binária de **GPT** (com GUIDs mixed-endian e CRC32 duplo) e **MBR/EBR** (com guarda contra ciclos), além de `ProbeFilesystem` (LUKS, BitLocker, NTFS, ReFS, exFAT, FAT32, XFS, ext2/3/4, Linux Swap, Btrfs) com janelas alinhadas a 4 KiB. |
 | `internal/planner` | Diagnóstico de fragmentação/bloqueio (`DiagnoseDisk`), planejamento mínimo em TBW (`PlanTransfer`, `PlanResize`, `PlanCompact`, `PlanMove`) e verificador formal independente (`VerifyPlan`). |
-| `internal/engine` | Interface `BlockDevice`/`VolumeController`, `FileDevice` estritamente alinhado a setor, cópia segura contra sobreposição (`OverlapSafeCopy`), atualização do `HiddenSectors` no BPB NTFS (`UpdateNTFSHiddenSectors`), journal atômico (`SaveJournalAtomic`, `CaptureTableBackup`, `RestoreTableBackup`), cenários demo/64 MiB e executor (`ExecutePlan`, `ResumeFromJournal`). |
-| `internal/win32` | Implementação nativa Windows (`//go:build windows`) para enumeração e I/O físico (`\\.\PhysicalDriveN`), detecção de SSD/TRIM/alinhamento, lock/dismount, NTFS shrink/extend, elevação UAC (`ShellExecuteW "runas"`) e helper WSL2 (`ResizeExtViaWSL`). Off-Windows usa `provider_stub.go`. |
+| `internal/engine` | Interface `BlockDevice`/`VolumeController`, `FileDevice` estritamente alinhado a setor, cópia segura contra sobreposição (`OverlapSafeCopy`), atualização do `HiddenSectors` no BPB NTFS (`UpdateNTFSHiddenSectors`), journal atômico (`SaveJournalAtomic`, `CaptureTableBackup`, `RestoreTableBackup`), imagens de teste de 64 MiB (usadas só em testes/CI) e executor (`ExecutePlan`, `ResumeFromJournal`). |
+| `internal/win32` | Implementação nativa Windows (`//go:build windows`) para enumeração e I/O físico (`\\.\PhysicalDriveN`), detecção de SSD/TRIM/alinhamento, lock/dismount, NTFS shrink/extend, elevação UAC (`ShellExecuteW "runas"`); ext2/3/4 é aumentado só na tabela (o usuário roda `resize2fs` no Linux) e a redução é recusada. Off-Windows usa `provider_stub.go`. |
 | `internal/server` | Servidor HTTP local em `127.0.0.1` com UI web embutida (`//go:embed ui/*`), SSE para progresso em tempo real, endpoint de auditoria (`/api/audit`) e proteção por loopback/Origin/token. |
-| `cmd/partition-manual` | Ponto de entrada CLI (`gui`, `inspect`, `plan`, `verify`, `apply`, `recover`, `create-test-image`, `version`, `help`), launcher de navegador (`Edge --app` / `Chrome --app` / `rundll32` no Windows; `xdg-open` / `open` off-Windows) e `app.manifest`. |
+| `cmd/partition-manual` | Ponto de entrada CLI (`gui`, `inspect`, `plan`, `verify`, `apply`, `recover`, `version`, `help`), launcher de navegador (`Edge --app` / `Chrome --app` / `rundll32` no Windows; `xdg-open` / `open` off-Windows) e `app.manifest`. |
 
 ## Planejador por Programação Dinâmica ($O(n^2)$)
 
@@ -125,7 +125,7 @@ Em `internal/win32/`:
   - `FSCTL_SHRINK_VOLUME` em **2 fases** (`ShrinkPrepare` → `ShrinkCommit`, com `ShrinkAbort` em caso de falha)
   - `FSCTL_EXTEND_VOLUME` para expansão online de NTFS
 - **Elevação UAC (`elevation_windows.go`):** Verificação via `TokenElevation` e relançamento via `ShellExecuteW` com verbo `"runas"`.
-- **Linux ext2/ext3/ext4 via WSL2 (`wsl_windows.go`):** Detecta `wsl.exe` + `e2fsck` + `resize2fs`, monta o disco físico com `wsl.exe --mount \\.\PHYSICALDRIVE<N> --bare`, identifica o dispositivo de bloco novo via `lsblk -J`, executa `e2fsck -f -y` (aceitando exit code `0` ou `1`) seguido de `resize2fs`, e desmonta no `defer` com argumentos validados sem invocação de shell.
+- **Linux ext2/ext3/ext4:** Sem WSL (o `wsl --mount` não anexa o disco do Windows em execução). Aumentar = só a entrada da tabela cresce, com nota no plano para rodar `sudo resize2fs` no Linux; mover = cópia bit a bit pelo motor; reduzir = recusado pelo planejador em disco real.
 
 ## Modelo de Segurança do Servidor Local
 
@@ -135,4 +135,5 @@ O servidor em `internal/server/server.go` foi projetado para evitar exposição 
 - **Validação de `Host` e `Origin`:** Rejeita qualquer cabeçalho `Host` fora de `127.0.0.1`, `localhost` ou `::1` e bloqueia requisições com `Origin` cruzado ou de outra porta (`HTTP 403`).
 - **Token de sessão criptográfico:** Gera 32 bytes via `crypto/rand` (hex de 64 caracteres) por execução; endpoints `/api/*` exigem `X-Session-Token` ou `Authorization: Bearer <token>` validado em tempo constante (`crypto/subtle.ConstantTimeCompare`). O parâmetro `?token=` é aceito **apenas** no stream SSE `GET /api/jobs/{id}/events`.
 - **Confirmação explícita para escrita:** `POST /api/apply` exige confirmação explícita (`CONFIRMAR`) e verificação do `plan_hash`.
+- **Plano guardado no servidor:** cada plano gerado fica guardado no servidor pelo `plan_id`; `POST /api/apply` recebe só `plan_id` + `plan_hash` e executa a cópia guardada. O plano nunca volta do navegador, porque números de 64 bits (como os atributos GPT da WinRE, `0x8000000000000001`) perdem precisão no JavaScript e mudariam o hash. Planos são descartados sempre que os discos são relidos.
 - **Cabeçalhos de segurança:** Middleware aplica cabeçalhos defensivos em todas as respostas HTTP.

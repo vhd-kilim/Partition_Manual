@@ -10,14 +10,16 @@ Não é necessário instalar Go nem compilar nada para usar no Windows:
 
 1. Acesse a página de [Releases](https://github.com/vhd-kilim/Partition_Manual/releases/latest).
 2. Baixe o pacote pronto:
-   - **`PartitionManual-v1.0.0-windows-amd64.zip`** — recomendado (Windows 10/11 64-bit).
-   - **`PartitionManual-v1.0.0-windows-386.zip`** — sistemas Windows 32-bit.
+   - **`PartitionManual-v1.1.0-windows-amd64.zip`** — recomendado (Windows 10/11 64-bit).
+   - **`PartitionManual-v1.1.0-windows-386.zip`** — sistemas Windows 32-bit.
 3. Extraia o arquivo `.zip` em qualquer pasta.
-4. Dê duplo clique em **`PartitionManual.exe`** (ou em **`Abrir-Modo-Simulacao.bat`** para explorar com segurança em modo simulação).
+4. Dê duplo clique em **`PartitionManual.exe`**. O programa pede permissão de administrador (aviso do Windows/UAC) e abre a interface no navegador já mostrando os discos do computador.
 5. *(Opcional)* Verifique a integridade do download usando `SHA256SUMS.txt`:
    ```powershell
-   certutil -hashfile PartitionManual-v1.0.0-windows-amd64.zip SHA256
+   certutil -hashfile PartitionManual-v1.1.0-windows-amd64.zip SHA256
    ```
+
+Não é preciso WSL, Linux nem nenhum outro programa instalado: tudo é feito com as APIs nativas do Windows.
 
 ## Principais Recursos
 
@@ -29,20 +31,14 @@ Não é necessário instalar Go nem compilar nada para usar no Windows:
 - **Execução segura com journal atômico:** Salva backup binário da tabela GPT/MBR primária e secundária antes de qualquer escrita, grava checkpoints atômicos (`.tmp` → `fsync` → `rename`) e permite retomar operações interrompidas ou restaurar a tabela original.
 - **Interface web local embutida + CLI completa:** Servidor loopback em `127.0.0.1` protegido por token aleatório de 32 bytes e checagem de `Origin`, além de subcomandos CLI roteirizáveis para inspeção, planejamento, verificação, aplicação, recuperação e testes E2E.
 
-## Modos de Operação
+## Como o programa funciona
 
-| Modo | Plataforma | Como usar | Escreve em disco físico? |
-| :--- | :--- | :--- | :--- |
-| **Simulação (Demo)** | Windows / Linux / macOS | `partition-manual gui --demo` ou `--scenario <nome>` | Não (em memória) |
-| **Imagem Real (`.img`/`.raw`)** | Windows / Linux / macOS | `--image caminho/disco.img` | Não (apenas no arquivo `.img`) |
-| **Disco Físico Win32** | Windows 10/11 (Admin/UAC) | `partition-manual gui` ou `--disk N` | **Sim** (mediante confirmação) |
-
-### Cenários incluídos (`--scenario`)
-
-- `dualboot-win11-ubuntu`: NVMe 512 GiB (demo) / 64 MiB (`.img`) — `EFI`, `MSR`, `Windows 11`, `WinRE`, `Ubuntu` (ext4), `Swap`.
-- `dual-windows-10-11`: SATA SSD 512 GiB (demo) / 64 MiB (`.img`) — `EFI`, `MSR`, `Windows 10`, `Dados`, `Windows 11`, `WinRE`.
-- `fragmented-nvme-4kn`: NVMe 4Kn 1 TiB (demo) / 64 MiB (`.img`) — 3 lacunas dispersas e partição `Data` alinhada apenas em 4 KiB (para teste de compactação e realinhamento a 1 MiB).
-- `win-right-of-linux`: NVMe 512 GiB (demo) / 64 MiB (`.img`) — `Ubuntu` à esquerda de `Windows 11` ativo (demonstra detecção de `offline_preos_required`).
+- A interface mostra **apenas os discos reais do computador**. Não existe modo de simulação.
+- Sem permissão de administrador, o programa não consegue ler os discos: a tela mostra só o botão **Reabrir como administrador**.
+- Cada plano é guardado pelo próprio programa e aplicado pelo seu identificador e hash SHA-256, exatamente como foi revisado na tela. Se o disco mudar (ou o programa for reaberto), o plano antigo é descartado e um novo é gerado automaticamente.
+- Depois de cada aplicação (com sucesso ou erro) os discos são lidos de novo e o mapa mostra o estado real.
+- O início da partição do Windows que está rodando nunca é movido com o Windows ligado. Se o único jeito de liberar o espaço for esse, o programa explica e não aplica.
+- Para desenvolvimento e testes, a CLI aceita `--image arquivo.img` (um arquivo de imagem de disco em vez do disco físico).
 
 ## Fluxos Dual-Boot Suportados
 
@@ -51,7 +47,9 @@ Não é necessário instalar Go nem compilar nada para usar no Windows:
 3. **Windows à direita do Linux:** Quando transferir espaço exigiria mover o **início** do Windows ativo, o planejador classifica o plano como `offline_preos_required` e o motor bloqueia a execução online sem `--allow-offline`.
 4. **Compactação e realinhamento 4Kn:** Reúne lacunas dispersas e realinha partições para múltiplos de `1 MiB` com mínimo movimento de bytes.
 
-> **Nota sobre ext2/ext3/ext4:** No Windows, o redimensionamento de partições Linux utiliza o helper integrado via **WSL2** (`e2fsck` + `resize2fs`) quando disponível (`wsl.exe --mount --bare`). Veja os pré-requisitos e limitações em [SAFETY.md](SAFETY.md).
+> **Nota sobre partições Linux (ext2/ext3/ext4):** O Windows não consegue alterar o conteúdo de um sistema de arquivos ext4, e o WSL não consegue anexar o disco onde o próprio Windows está rodando. Por isso:
+> - **Aumentar** uma partição Linux: o programa aumenta a partição na tabela. Depois, inicie o Linux e rode `sudo resize2fs /dev/<partição>` (por exemplo `sudo resize2fs /dev/nvme0n1p5`) para o ext4 ocupar o espaço novo. Isso é seguro e funciona com o Linux ligado. Até lá o Linux continua funcionando normalmente, só sem usar o espaço extra.
+> - **Reduzir** uma partição Linux: não é feito pelo Windows. Reduza-a pelo próprio Linux (por exemplo com um pendrive do GParted Live) e depois use o espaço livre aqui.
 
 ## Compilação e Execução
 
@@ -74,16 +72,19 @@ make build-linux
 make verify-all
 ```
 
-> No Windows, `cmd/partition-manual/app.manifest` define DPI `PerMonitorV2`, compatibilidade Windows 10/11 e `requestedExecutionLevel="asInvoker"` (permitindo abrir a UI sem UAC e elevar sob demanda pelo botão integrado). Opcionalmente, ferramentas externas como `rsrc` ou `windres` podem embutir o manifesto em um arquivo `.syso` antes do build.
+> No Windows, `cmd/partition-manual/app.manifest` define DPI `PerMonitorV2`, compatibilidade Windows 10/11 e `requestedExecutionLevel="asInvoker"`; ao abrir a interface sem privilégios, o próprio programa pede elevação (UAC) e reabre como administrador. Opcionalmente, ferramentas externas como `rsrc` ou `windres` podem embutir o manifesto em um arquivo `.syso` antes do build.
 
 ## Uso Rápido pela CLI
 
 ```bash
-# Iniciar interface gráfica local (modo simulação)
-./dist/partition-manual gui --demo
+# Iniciar a interface gráfica (no Windows, com os discos do computador)
+partition-manual gui
 
-# Gerar uma imagem GPT real de 64 MiB para testes seguros
-./dist/partition-manual create-test-image --scenario dualboot-win11-ubuntu --out test.img
+# Desenvolvimento: gerar uma imagem GPT de 64 MiB para testes (ferramenta separada, não faz parte do programa)
+go run ./tools/mkimage -scenario dualboot-win11-ubuntu -out test.img
+
+# Desenvolvimento: abrir a interface sobre um arquivo de imagem em vez do disco físico
+./dist/partition-manual gui --image test.img
 
 # Inspecionar layout, alinhamento e diagnóstico de espaçamento
 ./dist/partition-manual inspect --image test.img
@@ -112,10 +113,10 @@ make verify-all
 ./dist/partition-manual recover --journal test.img.journal.json --image test.img --restore-backup
 ```
 
-> Nota: ao criar uma imagem com `create-test-image`, os IDs retornados no JSON de criação usam nomes semânticos (`p-win11`, `p-winre`, `p-ubuntu`). Ao reabrir o arquivo binário com `--image`, `table.ReadDiskLayout` lê diretamente da tabela GPT/MBR e atribui IDs posicionais (`p1`..`pN`, ex.: `p3` = Windows 11, `p4` = WinRE, `p5` = Ubuntu). Use `inspect --image` para confirmar os IDs exatos antes de planejar.
+> Nota: ao abrir um arquivo com `--image`, `table.ReadDiskLayout` lê diretamente da tabela GPT/MBR e atribui IDs posicionais (`p1`..`pN`; na imagem `dualboot-win11-ubuntu`, `p3` = Windows 11, `p4` = WinRE, `p5` = Ubuntu). Use `inspect --image` para confirmar os IDs exatos antes de planejar.
 
 ## Documentação Adicional
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Arquitetura de pacotes, algoritmo DP, agendamento sem colisão, GPT/MBR, journal, Win32 e modelo de segurança.
-- [SAFETY.md](SAFETY.md) — Regras online vs offline Pre-OS, NTFS em 2 fases, WSL2 ext2/3/4, limitações (LUKS/BitLocker/MBR estendida), TRIM e procedimentos de recuperação.
+- [SAFETY.md](SAFETY.md) — Regras online vs offline Pre-OS, NTFS em 2 fases, partições Linux ext2/3/4, limitações (LUKS/BitLocker/MBR estendida), TRIM e procedimentos de recuperação.
 - [AI_VERIFICATION_GUIDE.md](AI_VERIFICATION_GUIDE.md) — Checklist reproduzível e schema de auditoria (`/api/audit`) para verificação automatizada do repositório.

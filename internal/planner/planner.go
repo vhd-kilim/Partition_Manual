@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 
 	"github.com/vhd-kilim/Partition_Manual/internal/model"
 )
@@ -86,7 +87,10 @@ func fsResizeMethod(p model.Partition, disk model.Disk) string {
 	case model.FSNTFS:
 		return "win32-ntfs"
 	case model.FSExt2, model.FSExt3, model.FSExt4:
-		return "wsl-resize2fs"
+		if disk.IsSimulated {
+			return "image-metadata"
+		}
+		return "partition-only-resize2fs-in-linux"
 	case model.FSUnallocated:
 		return "raw"
 	default:
@@ -99,9 +103,9 @@ func fsResizeMethod(p model.Partition, disk model.Disk) string {
 		case model.FSLinuxSwap:
 			return "mkswap"
 		case model.FSBtrfs:
-			return "wsl-btrfs"
+			return "partition-only"
 		case model.FSXFS:
-			return "wsl-xfs"
+			return "partition-only"
 		default:
 			return "raw"
 		}
@@ -697,7 +701,9 @@ func finalizePlan(
 	var totalBytesToCopy uint64
 	movedIDs := make(map[string]bool)
 	resizedIDs := make(map[string]bool)
-	var winREMoved, efiMoved, activeOSMoved, linuxMoved, extResized, unknownUsedShrunk, bitlockerTouched, xfsShrunk bool
+	var winREMoved, efiMoved, activeOSMoved, linuxMoved, unknownUsedShrunk, bitlockerTouched, xfsShrunk bool
+	var extShrunk, extGrown []string
+	bootloaderNotes := make([]string, 0)
 
 	beforeByID := make(map[string]model.Partition, len(top))
 	for _, p := range top {
@@ -722,13 +728,17 @@ func finalizePlan(
 			if p.OSRole == model.RoleLinux {
 				linuxMoved = true
 			}
-			if p.IsEncrypted && p.Filesystem == model.FSBitLocker {
+			if p.IsEncrypted && p.Filesystem != model.FSLUKS {
 				bitlockerTouched = true
 			}
 		case model.OpShrink, model.OpExtend:
 			resizedIDs[p.ID] = true
 			if isExtFS(p.Filesystem) {
-				extResized = true
+				if op.Type == model.OpShrink {
+					extShrunk = append(extShrunk, p.DisplayName())
+				} else {
+					extGrown = append(extGrown, p.DisplayName())
+				}
 			}
 			if op.Type == model.OpShrink && !p.UsedKnown && p.MinSizeBytes == 0 && needsFSResize(p) {
 				unknownUsedShrunk = true
@@ -736,7 +746,7 @@ func finalizePlan(
 			if op.Type == model.OpShrink && p.Filesystem == model.FSXFS {
 				xfsShrunk = true
 			}
-			if p.IsEncrypted && p.Filesystem == model.FSBitLocker {
+			if p.IsEncrypted && p.Filesystem != model.FSLUKS {
 				bitlockerTouched = true
 			}
 		}
@@ -744,21 +754,20 @@ func finalizePlan(
 
 	warnings := append([]string(nil), extraWarnings...)
 	if before.IsReadOnly {
-		warnings = append(warnings, "O disco está marcado como somente leitura; este plano é apenas para pré-visualização/simulação.")
+		warnings = append(warnings, "O disco está marcado como somente leitura; este plano serve apenas para pré-visualização e não poderá ser aplicado.")
 	}
 	if activeOSMoved {
 		execMode = model.ExecOfflinePreOSRequired
 		warnings = append(warnings, "A partição do sistema operacional ativo (OS) precisa ser movida; a execução requer ambiente offline Pré-OS (WinPE ou mídia de recuperação).")
 	}
-	if extResized {
-		if !before.IsSimulated {
-			if execMode == model.ExecOnline {
-				execMode = model.ExecExternalFSResizeNeeded
-			}
-			warnings = append(warnings, "O redimensionamento de partições ext2/ext3/ext4 em discos reais requer ferramentas externas via WSL2/e2fsprogs (e2fsck/resize2fs).")
-		} else {
-			warnings = append(warnings, "Em disco físico, o redimensionamento de ext2/ext3/ext4 utilizaria WSL2/e2fsprogs (e2fsck/resize2fs).")
-		}
+	if len(extShrunk) > 0 && !before.IsSimulated {
+		return nil, fmt.Errorf("a partição Linux %s (ext2/3/4) precisaria ser reduzida, e isso não pode ser feito com segurança a partir do Windows. Reduza-a pelo próprio Linux (ex.: GParted Live), deixando o espaço livre, e depois use esse espaço aqui", strings.Join(extShrunk, ", "))
+	}
+	if len(extShrunk) > 0 {
+		warnings = append(warnings, "Arquivo de imagem: num disco real, reduzir uma partição Linux (ext2/3/4) não é feito pelo Windows; seria preciso reduzi-la antes pelo próprio Linux (ex.: GParted Live).")
+	}
+	if len(extGrown) > 0 {
+		bootloaderNotes = append(bootloaderNotes, fmt.Sprintf("A partição Linux %s cresce só na tabela de partições. Depois de aplicar, inicie o Linux e rode \"sudo resize2fs /dev/<partição>\" para o ext4 ocupar o espaço novo (é seguro e funciona com o sistema ligado). Até lá o Linux funciona normalmente.", strings.Join(extGrown, ", ")))
 	}
 	if unknownUsedShrunk {
 		warnings = append(warnings, "Uma ou mais partições foram reduzidas sem informação prévia de espaço usado; confirme a integridade dos dados antes de executar.")
@@ -770,7 +779,6 @@ func finalizePlan(
 		warnings = append(warnings, "Sistemas de arquivos XFS geralmente não suportam redução (shrink) in-place; avalie backup e recriação antes de aplicar.")
 	}
 
-	bootloaderNotes := make([]string, 0)
 	if len(movedIDs) > 0 {
 		if before.TableType == model.TableGPT {
 			bootloaderNotes = append(bootloaderNotes, "Os identificadores GPT PARTUUID (UniqueGUID) e TypeGUID são preservados ao mover partições.")

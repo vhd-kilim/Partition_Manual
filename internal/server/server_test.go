@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -87,8 +86,43 @@ func decodeBody(t *testing.T, resp *http.Response, dst any) {
 	}
 }
 
+// newTestImage writes a real 64 MiB GPT test image (never a physical disk).
+func newTestImage(t *testing.T, scenario string) string {
+	t.Helper()
+	imgPath := filepath.Join(t.TempDir(), scenario+".img")
+	if _, err := engine.CreateTestDiskImage(imgPath, scenario); err != nil {
+		t.Fatalf("CreateTestDiskImage(%q): %v", scenario, err)
+	}
+	return imgPath
+}
+
+func getDisks(t *testing.T, baseURL, token string) (string, []model.Disk) {
+	t.Helper()
+	var disksResp struct {
+		Mode  string       `json:"mode"`
+		Disks []model.Disk `json:"disks"`
+	}
+	resp := doAPI(t, http.MethodGet, baseURL+"/api/disks", token, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/api/disks got %d", resp.StatusCode)
+	}
+	decodeBody(t, resp, &disksResp)
+	return disksResp.Mode, disksResp.Disks
+}
+
+func partByName(t *testing.T, d model.Disk, gptName string) model.Partition {
+	t.Helper()
+	for _, p := range d.Partitions {
+		if p.GPTName == gptName {
+			return p
+		}
+	}
+	t.Fatalf("partition %q not found in disk %q", gptName, d.ID)
+	return model.Partition{}
+}
+
 func TestAuthAndSecurityHeaders(t *testing.T) {
-	_, baseURL, token := startTestServer(t, Options{Demo: true})
+	_, baseURL, token := startTestServer(t, Options{ImagePath: newTestImage(t, "dualboot-win11-ubuntu")})
 
 	// 1. Missing token -> 401
 	for _, ep := range []string{"/api/status", "/api/disks"} {
@@ -161,47 +195,59 @@ func TestAuthAndSecurityHeaders(t *testing.T) {
 	}
 }
 
-func TestStatusDisksAndAuditEndpoints(t *testing.T) {
-	_, baseURL, token := startTestServer(t, Options{Demo: true, Scenario: "dualboot-win11-ubuntu"})
+func TestNoSimulationModeOffWindows(t *testing.T) {
+	_, baseURL, token := startTestServer(t, Options{})
 
-	// GET /api/status
 	var status map[string]any
 	resp := doAPI(t, http.MethodGet, baseURL+"/api/status", token, nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("/api/status got %d", resp.StatusCode)
 	}
 	decodeBody(t, resp, &status)
-	if status["mode"] != "simulation" {
-		t.Errorf("mode = %v, want simulation", status["mode"])
+	if status["mode"] != "unsupported" {
+		t.Fatalf("mode = %v, want unsupported (no fake demo disks)", status["mode"])
 	}
-	if status["active_disk_id"] != "dualboot-win11-ubuntu" {
-		t.Errorf("active_disk_id = %v, want dualboot-win11-ubuntu", status["active_disk_id"])
+	if _, ok := status["active_scenario"]; ok {
+		t.Errorf("status must not expose simulation scenarios: %v", status)
 	}
-	if status["demo_available"] != true {
-		t.Errorf("demo_available = %v, want true", status["demo_available"])
+	if mode, disks := getDisks(t, baseURL, token); mode != "unsupported" || len(disks) != 0 {
+		t.Fatalf("expected no disks off Windows, got mode=%q disks=%d", mode, len(disks))
+	}
+	for _, ep := range []string{"/api/scenarios/load", "/api/image/open"} {
+		resp = doAPI(t, http.MethodPost, baseURL+ep, token, map[string]any{"scenario": "dualboot-win11-ubuntu"}, nil)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s got %d, want 404 (simulation removed)", ep, resp.StatusCode)
+		}
+		_ = resp.Body.Close()
+	}
+}
+
+func TestStatusDisksAndAuditEndpoints(t *testing.T) {
+	_, baseURL, token := startTestServer(t, Options{ImagePath: newTestImage(t, "fragmented-nvme-4kn")})
+
+	var status map[string]any
+	resp := doAPI(t, http.MethodGet, baseURL+"/api/status", token, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/api/status got %d", resp.StatusCode)
+	}
+	decodeBody(t, resp, &status)
+	if status["mode"] != "image" {
+		t.Errorf("mode = %v, want image", status["mode"])
 	}
 	if status["version"] != "test-1.0" {
 		t.Errorf("version = %v, want test-1.0", status["version"])
 	}
 
-	// GET /api/disks
-	var disksResp struct {
-		Mode         string       `json:"mode"`
-		Disks        []model.Disk `json:"disks"`
-		ActiveDiskID string       `json:"active_disk_id"`
+	mode, disks := getDisks(t, baseURL, token)
+	if mode != "image" || len(disks) != 1 {
+		t.Fatalf("unexpected /api/disks response: mode=%q len=%d", mode, len(disks))
 	}
-	resp = doAPI(t, http.MethodGet, baseURL+"/api/disks", token, nil, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("/api/disks got %d", resp.StatusCode)
-	}
-	decodeBody(t, resp, &disksResp)
-	if disksResp.Mode != "simulation" || len(disksResp.Disks) != 4 {
-		t.Fatalf("unexpected /api/disks response: mode=%q len=%d", disksResp.Mode, len(disksResp.Disks))
+	if disks[0].LogicalSectorSize != 4096 {
+		t.Errorf("logical sector size = %d, want 4096", disks[0].LogicalSectorSize)
 	}
 
-	// GET /api/audit
 	var audit map[string]any
-	resp = doAPI(t, http.MethodGet, baseURL+"/api/audit?disk_id=fragmented-nvme-4kn", token, nil, nil)
+	resp = doAPI(t, http.MethodGet, baseURL+"/api/audit?disk_id="+url.QueryEscape(disks[0].ID), token, nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("/api/audit got %d", resp.StatusCode)
 	}
@@ -209,47 +255,25 @@ func TestStatusDisksAndAuditEndpoints(t *testing.T) {
 	if audit["schema_version"] != "1.0" {
 		t.Errorf("schema_version = %v, want 1.0", audit["schema_version"])
 	}
-	ssdHealth, ok := audit["ssd_health"].(map[string]any)
-	if !ok {
+	if _, ok := audit["ssd_health"].(map[string]any); !ok {
 		t.Fatalf("missing ssd_health object in audit report")
-	}
-	if ssdHealth["is_ssd"] != true {
-		t.Errorf("ssd_health.is_ssd = %v, want true", ssdHealth["is_ssd"])
-	}
-	if mis, _ := ssdHealth["misaligned_partitions"].([]any); len(mis) == 0 {
-		t.Errorf("expected misaligned_partitions for fragmented-nvme-4kn, got %v", ssdHealth["misaligned_partitions"])
 	}
 }
 
-func TestScenariosLoadAndTransferReorgPlan(t *testing.T) {
-	_, baseURL, token := startTestServer(t, Options{Demo: true})
+func TestTransferPlanVerifyAndApplyGuards(t *testing.T) {
+	_, baseURL, token := startTestServer(t, Options{ImagePath: newTestImage(t, "dualboot-win11-ubuntu")})
+	_, disks := getDisks(t, baseURL, token)
+	disk := disks[0]
+	win := partByName(t, disk, "Windows 11 Pro")
+	ubuntu := partByName(t, disk, "Ubuntu 24.04")
 
-	// 1. Load simulation scenario
-	var simResp struct {
-		Mode  string       `json:"mode"`
-		Disk  model.Disk   `json:"disk"`
-		Disks []model.Disk `json:"disks"`
-	}
-	resp := doAPI(t, http.MethodPost, baseURL+"/api/scenarios/load", token, map[string]any{
-		"scenario":   "dualboot-win11-ubuntu",
-		"real_image": false,
-	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("load simulation scenario got %d", resp.StatusCode)
-	}
-	decodeBody(t, resp, &simResp)
-	if simResp.Mode != "simulation" || simResp.Disk.ID != "dualboot-win11-ubuntu" {
-		t.Fatalf("unexpected simulation load response: mode=%q disk=%q", simResp.Mode, simResp.Disk.ID)
-	}
-
-	// 2. Plan transfer Win11 -> Ubuntu across WinRE
 	var plan model.Plan
-	resp = doAPI(t, http.MethodPost, baseURL+"/api/plan/transfer", token, map[string]any{
-		"disk_id":                        "dualboot-win11-ubuntu",
-		"source_partition_id":            "p-win11",
-		"target_partition_id":            "p-ubuntu",
-		"amount_bytes":                   uint64(40) * 1024 * 1024 * 1024,
-		"use_existing_free_first":        true,
+	resp := doAPI(t, http.MethodPost, baseURL+"/api/plan/transfer", token, map[string]any{
+		"disk_id":                        disk.ID,
+		"source_partition_id":            win.ID,
+		"target_partition_id":            ubuntu.ID,
+		"amount_bytes":                   uint64(8) * 1024 * 1024,
+		"use_existing_free_first":        false,
 		"allow_moving_system_partitions": true,
 	}, nil)
 	if resp.StatusCode != http.StatusOK {
@@ -258,17 +282,13 @@ func TestScenariosLoadAndTransferReorgPlan(t *testing.T) {
 		t.Fatalf("plan transfer got %d: %s", resp.StatusCode, string(raw))
 	}
 	decodeBody(t, resp, &plan)
-	if !plan.Verified {
-		t.Fatalf("expected verified plan, got false")
+	if !plan.Verified || plan.PlanHash == "" || plan.PlanID == "" || len(plan.Operations) == 0 {
+		t.Fatalf("expected verified plan with id/hash/operations, got %+v", plan)
 	}
 	if !plan.Diagnosis.ReorganizationRequired {
-		t.Fatalf("expected reorganization_required=true across WinRE, got false")
-	}
-	if plan.PlanHash == "" || len(plan.Operations) == 0 {
-		t.Fatalf("expected non-empty plan hash and operations")
+		t.Fatalf("expected reorganization across WinRE")
 	}
 
-	// 3. Verify plan endpoint
 	var verifyResp struct {
 		Verified bool   `json:"verified"`
 		PlanHash string `json:"plan_hash"`
@@ -282,86 +302,50 @@ func TestScenariosLoadAndTransferReorgPlan(t *testing.T) {
 		t.Fatalf("unexpected verify response: %+v", verifyResp)
 	}
 
-	// 4. Reject tampered plan_hash on apply
-	resp = doAPI(t, http.MethodPost, baseURL+"/api/apply", token, map[string]any{
-		"plan":      plan,
-		"plan_hash": "tampered-hash",
-	}, nil)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("tampered apply hash got %d, want 400", resp.StatusCode)
-	}
-	_ = resp.Body.Close()
-
-	// 5. Load real 64 MiB .img scenario
-	var imgResp struct {
-		Mode      string     `json:"mode"`
-		Disk      model.Disk `json:"disk"`
-		ImagePath string     `json:"image_path"`
-	}
-	resp = doAPI(t, http.MethodPost, baseURL+"/api/scenarios/load", token, map[string]any{
-		"scenario":   "dualboot-win11-ubuntu",
-		"real_image": true,
-	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
+	// Tampered hash -> 409, unknown plan -> 409 (UI regenerates the plan).
+	for _, body := range []map[string]any{
+		{"plan_id": plan.PlanID, "plan_hash": "tampered-hash"},
+		{"plan_id": "plan-desconhecido", "plan_hash": plan.PlanHash},
+	} {
+		resp = doAPI(t, http.MethodPost, baseURL+"/api/apply", token, body, nil)
+		if resp.StatusCode != http.StatusConflict {
+			t.Fatalf("apply %v got %d, want 409", body, resp.StatusCode)
+		}
 		_ = resp.Body.Close()
-		t.Fatalf("load real_image got %d: %s", resp.StatusCode, string(raw))
 	}
-	decodeBody(t, resp, &imgResp)
-	if imgResp.Mode != "image" {
-		t.Fatalf("expected mode=image, got %q", imgResp.Mode)
+}
+
+func TestRunningWindowsMoveIsDetected(t *testing.T) {
+	plan := &model.Plan{
+		BeforeDisk: model.Disk{Partitions: []model.Partition{{ID: "c", GPTName: "Windows", IsActiveOS: true}}},
+		Operations: []model.Operation{{Type: model.OpMove, PartitionID: "c", OldStartLBA: 2048, NewStartLBA: 4096}},
 	}
-	fi, err := os.Stat(imgResp.ImagePath)
-	if err != nil {
-		t.Fatalf("expected real image file at %q: %v", imgResp.ImagePath, err)
+	if runningWindowsMovedBy(plan) == "" {
+		t.Fatalf("expected moving the running Windows partition to be detected")
 	}
-	if fi.Size() != 64*1024*1024 {
-		t.Fatalf("expected 64 MiB image, got %d bytes", fi.Size())
+	plan.Operations = []model.Operation{{Type: model.OpShrink, PartitionID: "c", OldStartLBA: 2048, NewStartLBA: 2048}}
+	if got := runningWindowsMovedBy(plan); got != "" {
+		t.Fatalf("shrinking in place must be allowed, got %q", got)
 	}
 }
 
 func TestApplyRealImageAndSSEStream(t *testing.T) {
-	_, baseURL, token := startTestServer(t, Options{Demo: true})
+	_, baseURL, token := startTestServer(t, Options{ImagePath: newTestImage(t, "dualboot-win11-ubuntu")})
+	_, startDisks := getDisks(t, baseURL, token)
+	imgDisk := startDisks[0]
 
-	// Create real 64 MiB dualboot image via API.
-	var imgResp struct {
-		Mode      string     `json:"mode"`
-		Disk      model.Disk `json:"disk"`
-		ImagePath string     `json:"image_path"`
-	}
-	resp := doAPI(t, http.MethodPost, baseURL+"/api/scenarios/load", token, map[string]any{
-		"scenario":   "dualboot-win11-ubuntu",
-		"real_image": true,
-	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		t.Fatalf("load real_image got %d: %s", resp.StatusCode, string(raw))
-	}
-	decodeBody(t, resp, &imgResp)
-
-	partByID := func(d model.Disk, id string) model.Partition {
-		for _, p := range d.Partitions {
-			if p.ID == id {
-				return p
-			}
-		}
-		t.Fatalf("partition %q not found in disk %q", id, d.ID)
-		return model.Partition{}
-	}
-
-	origWin11 := partByID(imgResp.Disk, "p-win11")
-	origWinRE := partByID(imgResp.Disk, "p-winre")
-	origUbuntu := partByID(imgResp.Disk, "p-ubuntu")
+	origWin11 := partByName(t, imgDisk, "Windows 11 Pro")
+	origWinRE := partByName(t, imgDisk, "Windows RE tools")
+	origUbuntu := partByName(t, imgDisk, "Ubuntu 24.04")
 
 	const transferBytes uint64 = 8 * 1024 * 1024 // 8 MiB (exceeds ~5 MiB trailing gap, forcing WinRE relocation)
 
 	// Generate transfer plan from Win11 -> Ubuntu (without using existing free first, so Win11 definitely shrinks by 8 MiB).
 	var plan model.Plan
-	resp = doAPI(t, http.MethodPost, baseURL+"/api/plan/transfer", token, map[string]any{
-		"disk_id":                        imgResp.Disk.ID,
-		"source_partition_id":            "p-win11",
-		"target_partition_id":            "p-ubuntu",
+	resp := doAPI(t, http.MethodPost, baseURL+"/api/plan/transfer", token, map[string]any{
+		"disk_id":                        imgDisk.ID,
+		"source_partition_id":            origWin11.ID,
+		"target_partition_id":            origUbuntu.ID,
 		"amount_bytes":                   transferBytes,
 		"use_existing_free_first":        false,
 		"allow_moving_system_partitions": true,
@@ -376,13 +360,37 @@ func TestApplyRealImageAndSSEStream(t *testing.T) {
 		t.Fatalf("expected verified plan with reorganization_required=true, got verified=%v reorg=%v", plan.Verified, plan.Diagnosis.ReorganizationRequired)
 	}
 
-	// Apply plan.
+	// Real Windows WinRE partitions carry GPT attributes above 2^53. Make sure
+	// the image exercises that and that the browser-side rounding can no longer
+	// break apply (regression: "Hash do plano divergente").
+	if origWinRE.Attributes != 0x8000000000000001 {
+		t.Fatalf("expected WinRE attributes 0x8000000000000001 in test image, got %#x", origWinRE.Attributes)
+	}
+	rawPlan, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatalf("marshal plan: %v", err)
+	}
+	var browserPlan any // decoded like JavaScript does: every number is a float64
+	if err := json.Unmarshal(rawPlan, &browserPlan); err != nil {
+		t.Fatalf("unmarshal browser plan: %v", err)
+	}
+	var rounded model.Plan
+	reencoded, _ := json.Marshal(browserPlan)
+	if err := json.Unmarshal(reencoded, &rounded); err != nil {
+		t.Fatalf("decode rounded plan: %v", err)
+	}
+	if partByName(t, rounded.BeforeDisk, "Windows RE tools").Attributes == origWinRE.Attributes {
+		t.Fatalf("test setup: expected float64 round trip to alter the WinRE attributes")
+	}
+
+	// Apply plan exactly as the UI does: by plan_id + plan_hash.
 	var applyResp struct {
 		JobID string `json:"job_id"`
 	}
 	resp = doAPI(t, http.MethodPost, baseURL+"/api/apply", token, map[string]any{
-		"plan":      plan,
+		"plan_id":   plan.PlanID,
 		"plan_hash": plan.PlanHash,
+		"plan":      browserPlan,
 	}, nil)
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(resp.Body)
@@ -452,10 +460,10 @@ func TestApplyRealImageAndSSEStream(t *testing.T) {
 		t.Fatalf("expected 1 image disk, got %d", len(disksResp.Disks))
 	}
 	updated := disksResp.Disks[0]
-	newWin11 := partByID(updated, "p-win11")
-	newWinRE := partByID(updated, "p-winre")
-	newUbuntu := partByID(updated, "p-ubuntu")
-	plannedWinRE := partByID(plan.AfterDisk, "p-winre")
+	newWin11 := partByName(t, updated, "Windows 11 Pro")
+	newWinRE := partByName(t, updated, "Windows RE tools")
+	newUbuntu := partByName(t, updated, "Ubuntu 24.04")
+	plannedWinRE := partByName(t, plan.AfterDisk, "Windows RE tools")
 
 	if newWin11.SizeBytes != origWin11.SizeBytes-transferBytes {
 		t.Errorf("p-win11 size = %d, want %d (shrunk by 8 MiB)", newWin11.SizeBytes, origWin11.SizeBytes-transferBytes)
@@ -469,51 +477,10 @@ func TestApplyRealImageAndSSEStream(t *testing.T) {
 	if newWinRE.StartLBA != plannedWinRE.StartLBA {
 		t.Errorf("p-winre StartLBA = %d, want planned %d", newWinRE.StartLBA, plannedWinRE.StartLBA)
 	}
+	if newWinRE.Attributes != origWinRE.Attributes {
+		t.Errorf("p-winre attributes = %#x, want preserved %#x", newWinRE.Attributes, origWinRE.Attributes)
+	}
 	if newWinRE.Alignment != model.Align1MiB || newUbuntu.Alignment != model.Align1MiB {
 		t.Errorf("expected 1 MiB alignment after apply, got winre=%s ubuntu=%s", newWinRE.Alignment, newUbuntu.Alignment)
-	}
-}
-
-func TestOpenImageEndpoint(t *testing.T) {
-	tmpDir := t.TempDir()
-	imgPath := filepath.Join(tmpDir, "custom.img")
-	if _, err := engine.CreateTestDiskImage(imgPath, "fragmented-nvme-4kn"); err != nil {
-		t.Fatalf("CreateTestDiskImage failed: %v", err)
-	}
-
-	_, baseURL, token := startTestServer(t, Options{Demo: true})
-
-	// Reject non-.img/.raw extension
-	badPath := filepath.Join(tmpDir, "notes.txt")
-	if err := os.WriteFile(badPath, []byte("hello"), 0o600); err != nil {
-		t.Fatalf("write bad file: %v", err)
-	}
-	resp := doAPI(t, http.MethodPost, baseURL+"/api/image/open", token, map[string]any{"path": badPath}, nil)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for .txt file, got %d", resp.StatusCode)
-	}
-	_ = resp.Body.Close()
-
-	// Open real 4Kn image
-	var openResp struct {
-		Mode      string     `json:"mode"`
-		Disk      model.Disk `json:"disk"`
-		ImagePath string     `json:"image_path"`
-	}
-	resp = doAPI(t, http.MethodPost, baseURL+"/api/image/open", token, map[string]any{"path": imgPath}, nil)
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		t.Fatalf("/api/image/open got %d: %s", resp.StatusCode, string(raw))
-	}
-	decodeBody(t, resp, &openResp)
-	if openResp.Mode != "image" {
-		t.Errorf("mode = %q, want image", openResp.Mode)
-	}
-	if openResp.Disk.LogicalSectorSize != 4096 {
-		t.Errorf("logical sector size = %d, want 4096", openResp.Disk.LogicalSectorSize)
-	}
-	if len(openResp.Disk.Partitions) != 5 {
-		t.Errorf("expected 5 partitions in 4Kn image, got %d", len(openResp.Disk.Partitions))
 	}
 }

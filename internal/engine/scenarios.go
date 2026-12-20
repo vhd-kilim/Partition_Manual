@@ -195,6 +195,14 @@ func CreateTestDiskImage(path string, scenario string) (*model.Disk, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Atributos GPT reais do Windows: WinRE = obrigatória + sem letra de
+	// unidade (0x8000000000000001). Valores acima de 2^53 exercitam o caminho
+	// que antes quebrava o hash do plano no navegador.
+	for i := range spec.Partitions {
+		if spec.Partitions[i].OSRole == model.RoleWinRE {
+			spec.Partitions[i].Attributes = 0x8000000000000001
+		}
+	}
 
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("scenarios: create dir for %q: %w", path, err)

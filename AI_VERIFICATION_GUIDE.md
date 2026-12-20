@@ -45,7 +45,7 @@ PLAN="${WORKDIR}/plan.json"
 JOURNAL="${WORKDIR}/dualboot.img.journal.json"
 
 # 1. Criar imagem GPT real de 64 MiB (Windows 11 + WinRE + Ubuntu ext4 + Swap)
-"$BIN" create-test-image --scenario dualboot-win11-ubuntu --out "$IMG"
+go run ./tools/mkimage -scenario dualboot-win11-ubuntu -out "$IMG"
 
 # 2. Inspecionar tabela GPT antes da mudança (IDs lidos da tabela são p1..p6)
 "$BIN" inspect --image "$IMG" --json > "${WORKDIR}/before.json"
@@ -84,10 +84,10 @@ test -f "$JOURNAL"
 # 7. Re-inspecionar imagem modificada e validar tabela GPT íntegra
 "$BIN" inspect --image "$IMG"
 
-# 8. Testar cenário de compacto + realinhamento 4Kn (alinhamento 1 MiB)
+# 8. Testar compactação + realinhamento 4Kn (alinhamento 1 MiB)
 IMG4K="${WORKDIR}/frag4kn.img"
 PLAN4K="${WORKDIR}/compact4kn.json"
-"$BIN" create-test-image --scenario fragmented-nvme-4kn --out "$IMG4K"
+go run ./tools/mkimage -scenario fragmented-nvme-4kn -out "$IMG4K"
 "$BIN" plan compact --image "$IMG4K" --realign=true --out "$PLAN4K"
 "$BIN" verify --plan "$PLAN4K"
 
@@ -96,16 +96,17 @@ rm -rf "$WORKDIR"
 
 ## 3. Auditoria de API Local e Schema `/api/audit`
 
-Ao iniciar o servidor em modo headless:
+Ao iniciar o servidor em modo headless sobre uma imagem de teste (fora do Windows não há discos físicos; o modo fica `unsupported`):
 
 ```bash
-./dist/partition-manual gui --demo --no-browser --port 0
+go run ./tools/mkimage -scenario dualboot-win11-ubuntu -out /tmp/dualboot.img
+./dist/partition-manual gui --image /tmp/dualboot.img --no-browser --port 0
 ```
 
 O servidor imprime na saída padrão:
 
 ```text
-Partition Manual v1.0.0 iniciado.
+Partition Manual v1.1.0 iniciado.
 URL: http://127.0.0.1:<PORTA>/?token=<TOKEN_HEX_64>
 ```
 
@@ -114,7 +115,7 @@ Para consultar `GET /api/audit` (autenticado por `X-Session-Token` ou `Authoriza
 ```bash
 curl -fsS \
   -H "X-Session-Token: <TOKEN_HEX_64>" \
-  "http://127.0.0.1:<PORTA>/api/audit?disk_id=dualboot-win11-ubuntu"
+  "http://127.0.0.1:<PORTA>/api/audit"
 ```
 
 ### Schema JSON de `GET /api/audit`
@@ -123,18 +124,17 @@ curl -fsS \
 {
   "schema_version": "1.0",
   "generated_at": "2026-12-19T23:00:00Z",
-  "mode": "simulation",
+  "mode": "image",
   "environment": {
     "os": "linux",
     "arch": "amd64",
     "is_admin": false,
     "windows_supported": false,
-    "version": "1.0.0",
-    "active_scenario": "dualboot-win11-ubuntu",
-    "image_path": ""
+    "version": "1.1.0",
+    "image_path": "/tmp/dualboot.img"
   },
   "disk": {
-    "id": "dualboot-win11-ubuntu",
+    "id": "image:dualboot.img",
     "table_type": "gpt",
     "logical_sector_size": 512,
     "physical_sector_size": 4096,
@@ -169,9 +169,8 @@ curl -fsS \
 Endpoints principais protegidos por token (`X-Session-Token` ou `Authorization: Bearer`):
 - `GET /api/status`
 - `GET /api/disks`
-- `POST /api/scenarios/load`
-- `POST /api/image/open`
 - `POST /api/elevate`
+- `POST /api/physical/reload`
 - `POST /api/plan/transfer`
 - `POST /api/plan/resize`
 - `POST /api/plan/compact`
@@ -208,4 +207,5 @@ Todo plano aprovado (`plan.Verified == true`) deve satisfazer todas as 8 verific
 - **GPT/MBR & fallback de backup:** Confirmar que `internal/table/gpt_mbr_test.go` e `internal/table/probe_test.go` passam em 512B e 4096B.
 - **Crash & Resume por journal:** Confirmar que `TestCrashAndResumeFromJournal` em `internal/engine/executor_test.go` injeta `ErrInjectedCrash`, retoma do journal e valida integridade SHA-256 bit a bit de todas as partições.
 - **Adulteração de plano:** Confirmar que `TestVerifyPlan_DetectsTampering` e `verify --plan` detectam qualquer alteração em `plan.json`.
-- **Segurança de WSL2:** Confirmar em `internal/win32/wsl_windows.go` que `exec.Command` recebe argumentos validados diretamente (sem interpolação via shell com entrada do usuário).
+- **Plano aplicado = plano revisado:** Confirmar que `TestApplyRealImageAndSSEStream` em `internal/server/server_test.go` aplica por `plan_id` + `plan_hash` e preserva os atributos GPT de 64 bits da WinRE (`0x8000000000000001`), que o JavaScript arredondaria.
+- **Sem simulação nem WSL:** não existe `internal/win32/wsl_windows.go`, e as rotas `/api/scenarios/load` e `/api/image/open` respondem 404 (coberto por `TestNoSimulationModeOffWindows`).

@@ -29,23 +29,13 @@
 
       <div class="header-controls">
         <div class="status-cluster">
-          <span id="mode-badge" class="mode-badge mode-simulation">Simulação</span>
-          <span id="admin-status" class="admin-status">Usuário padrão</span>
-          <button id="btn-elevate" type="button" class="btn btn-secondary btn-sm hidden">
-            Reiniciar como Admin (UAC)
-          </button>
+          <span id="mode-badge" class="mode-badge mode-physical">Discos do computador</span>
+          <span id="admin-status" class="admin-status"></span>
         </div>
 
         <div class="scenario-cluster">
-          <label for="scenario-select" class="sr-only">Selecionar cenário</label>
-          <select id="scenario-select" class="select-control" title="Carregar cenário de teste">
-            <option value="dualboot-win11-ubuntu">Dual-Boot Win11 + Ubuntu</option>
-            <option value="dual-windows-10-11">Dual Windows 10 + 11</option>
-            <option value="fragmented-nvme-4kn">NVMe 4Kn Fragmentado</option>
-            <option value="win-right-of-linux">Windows à Direita do Linux</option>
-          </select>
-          <button id="btn-create-image" type="button" class="btn btn-outline btn-sm">
-            Criar Imagem Real (.img)
+          <button id="btn-refresh-disks" type="button" class="btn btn-outline btn-sm hidden" title="Ler novamente as partições dos discos">
+            Atualizar discos
           </button>
         </div>
       </div>
@@ -59,11 +49,24 @@
         </span>
       </div>
 
+      <section id="gate-panel" class="card section-block gate-panel hidden" aria-live="polite">
+        <h2 id="gate-title" class="card-title"></h2>
+        <p id="gate-text" class="gate-text"></p>
+        <div class="gate-actions">
+          <button id="btn-elevate" type="button" class="btn btn-primary hidden">
+            Reabrir como administrador
+          </button>
+        </div>
+      </section>
+
+      <div id="physical-error" class="alert alert-danger hidden" role="alert"></div>
+
       <div id="image-path-bar" class="image-path-bar hidden">
         <span class="image-path-label">Imagem ativa:</span>
         <code id="image-path-value" class="mono"></code>
       </div>
 
+      <div id="workspace">
       <section aria-labelledby="disk-selector-title" class="section-block">
         <div class="section-head">
           <h2 id="disk-selector-title" class="section-title">Discos Disponíveis</h2>
@@ -72,7 +75,7 @@
         <div id="disk-selector" class="disk-selector" role="list"></div>
       </section>
 
-      <section aria-labelledby="current-map-title" class="card section-block">
+      <section id="current-map-section" aria-labelledby="current-map-title" class="card section-block">
         <div class="card-head">
           <div>
             <h2 id="current-map-title" class="card-title">Mapa do Disco &mdash; Estado Atual</h2>
@@ -228,7 +231,7 @@
         <div id="offline-banner" class="alert alert-amber hidden" role="status">
           <div class="alert-title">Execução offline Pré-OS (WinPE) necessária</div>
           <p class="alert-body">
-            O início da partição do sistema operacional ativo precisa ser movido. Em um disco físico Windows em execução, esta operação deve ser executada a partir de mídia de recuperação/WinPE ou ambiente offline. No modo simulação ou imagem <code>.img</code>, você pode testar o plano confirmando o aviso ao aplicar.
+            Este plano precisa mover o início da partição do Windows que está rodando agora, e isso não é possível com o Windows ligado. Tente outra combinação (por exemplo, marcar "Aproveitar espaço não alocado existente primeiro" ou escolher outra partição de origem) ou rode o programa a partir de um pendrive WinPE.
           </p>
         </div>
 
@@ -301,6 +304,9 @@
         </div>
 
         <div class="plan-actions">
+          <button id="btn-replan" type="button" class="btn btn-outline">
+            Gerar plano novamente
+          </button>
           <button id="btn-export-plan" type="button" class="btn btn-secondary" disabled>
             Exportar Plano JSON
           </button>
@@ -363,6 +369,7 @@
           <pre id="audit-json-pre" class="json-pre mono">Carregando relatório...</pre>
         </div>
       </section>
+      </div>
     </main>
   </div>
 

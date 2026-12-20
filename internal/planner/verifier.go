@@ -360,7 +360,7 @@ func VerifyPlan(plan *model.Plan) error {
 
 	// Exact post-state check.
 	exactOK := logicalUnchanged && extendedUnchanged && geometryErr == "" && len(afterTop) == len(state)
-	exactDetail := "Estado final simulado corresponde exatamente a AfterDisk."
+	exactDetail := "O resultado calculado etapa por etapa corresponde exatamente ao layout final previsto."
 	if geometryErr != "" {
 		exactDetail = geometryErr
 	} else if !logicalUnchanged {

@@ -703,7 +703,7 @@ func resolvePartitionVolumeAndDisk(diskNumber int, sectorSize uint64, part model
 	return volDevPath, resolvedDisk, nil
 }
 
-// ShrinkFilesystem shrinks NTFS volumes via 2-phase FSCTL_SHRINK_VOLUME or ext2/3/4 via WSL2.
+// ShrinkFilesystem shrinks NTFS volumes via 2-phase FSCTL_SHRINK_VOLUME (ext2/3/4 is refused).
 func ShrinkFilesystem(part model.Partition, newSizeBytes uint64) error {
 	return shrinkFilesystem(-1, 512, part, newSizeBytes)
 }
@@ -755,21 +755,16 @@ func shrinkFilesystem(diskNumber int, sectorSize uint64, part model.Partition, n
 		return nil
 
 	case model.FSExt2, model.FSExt3, model.FSExt4:
-		resolvedDisk := diskNumber
-		if resolvedDisk < 0 {
-			_, resolvedDisk, _ = resolvePartitionVolumeAndDisk(-1, sectorSize, part)
-		}
-		if resolvedDisk < 0 {
-			return fmt.Errorf("número do disco físico desconhecido para redimensionar partição %s via WSL2", part.DisplayName())
-		}
-		return ResizeExtViaWSL(resolvedDisk, part.Index, newSizeBytes)
+		// O Windows não consegue reduzir ext2/3/4 com segurança (o antigo
+		// caminho via WSL2 não funciona no disco onde o próprio Windows roda).
+		return fmt.Errorf("a partição Linux %s (%s) não pode ser reduzida a partir do Windows; reduza-a pelo próprio Linux (ex.: GParted Live) e depois use o espaço livre aqui", part.DisplayName(), part.Filesystem)
 
 	default:
 		return fmt.Errorf("redução de sistema de arquivos %q não suportada online", part.Filesystem)
 	}
 }
 
-// ExtendFilesystem extends NTFS volumes via FSCTL_EXTEND_VOLUME or ext2/3/4 via WSL2.
+// ExtendFilesystem extends NTFS volumes via FSCTL_EXTEND_VOLUME; ext2/3/4 grows the partition only.
 func ExtendFilesystem(part model.Partition, newSizeBytes uint64) error {
 	return extendFilesystem(-1, 512, part, newSizeBytes)
 }
@@ -807,15 +802,11 @@ func extendFilesystem(diskNumber int, sectorSize uint64, part model.Partition, n
 		}
 		return nil
 
-	case model.FSExt2, model.FSExt3, model.FSExt4:
-		resolvedDisk := diskNumber
-		if resolvedDisk < 0 {
-			_, resolvedDisk, _ = resolvePartitionVolumeAndDisk(-1, sectorSize, part)
-		}
-		if resolvedDisk < 0 {
-			return fmt.Errorf("número do disco físico desconhecido para expandir partição %s via WSL2", part.DisplayName())
-		}
-		return ResizeExtViaWSL(resolvedDisk, part.Index, newSizeBytes)
+	case model.FSExt2, model.FSExt3, model.FSExt4, model.FSLinuxSwap, model.FSUnknown, model.FSUnallocated:
+		// Só a entrada da tabela cresce. Um ext4 menor que a partição é
+		// perfeitamente válido; o Linux ocupa o espaço novo depois com
+		// "sudo resize2fs /dev/<partição>" (crescimento online, sem WSL2).
+		return nil
 
 	default:
 		return fmt.Errorf("expansão de sistema de arquivos %q não suportada online", part.Filesystem)

@@ -133,11 +133,11 @@ func TestDualBoot_WinToUbuntu_OnlinePinned(t *testing.T) {
 			sawNTFS = op.FSResizeMethod == "win32-ntfs"
 		}
 		if op.PartitionID == "ubuntu" && op.Type == model.OpExtend {
-			sawExt4 = op.FSResizeMethod == "wsl-resize2fs"
+			sawExt4 = op.FSResizeMethod == "image-metadata"
 		}
 	}
 	if !sawNTFS || !sawExt4 {
-		t.Fatalf("expected win32-ntfs and wsl-resize2fs methods, got ops: %+v", plan.Operations)
+		t.Fatalf("expected win32-ntfs and image-metadata methods, got ops: %+v", plan.Operations)
 	}
 
 	// Verify WinRE bootloader note.
@@ -577,7 +577,8 @@ func TestSafetyRejectionsAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected verified tiny plan")
 	}
 
-	// 7. Non-simulated ext4 resize sets ExecExternalFSResizeNeeded.
+	// 7. Non-simulated ext4 growth is partition-only (no WSL2) and stays online,
+	// with a note telling the user to run resize2fs from Linux afterwards.
 	realDisk := makeDualBootWinLinuxDisk(false)
 	realDisk.TotalSectors += 40 * 1024 * 2048
 	realDisk.SizeBytes += 40 * giB
@@ -591,8 +592,26 @@ func TestSafetyRejectionsAndEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("real ext4 resize failed: %v", err)
 	}
-	if extPlan.ExecutionMode != model.ExecExternalFSResizeNeeded {
-		t.Fatalf("expected ExecExternalFSResizeNeeded on non-simulated ext4 resize, got %s", extPlan.ExecutionMode)
+	if extPlan.ExecutionMode == model.ExecExternalFSResizeNeeded {
+		t.Fatalf("ext4 growth must not require external tools (WSL2), got %s", extPlan.ExecutionMode)
+	}
+	if !strings.Contains(strings.Join(extPlan.BootloaderNotes, " "), "resize2fs") {
+		t.Fatalf("expected resize2fs-in-Linux note, got %v", extPlan.BootloaderNotes)
+	}
+	for _, w := range append(append([]string{}, extPlan.Warnings...), extPlan.BootloaderNotes...) {
+		if strings.Contains(w, "WSL2/e2fsprogs") {
+			t.Fatalf("plan still mentions WSL2 requirement: %q", w)
+		}
+	}
+
+	// 8. Non-simulated ext4 shrink is refused with an actionable message.
+	_, err = PlanResize(realDisk, model.ResizeRequest{
+		PartitionID:                 "ubuntu",
+		NewSizeBytes:                100 * giB,
+		AllowMovingSystemPartitions: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "Linux") {
+		t.Fatalf("expected real ext4 shrink to be refused, got %v", err)
 	}
 }
 

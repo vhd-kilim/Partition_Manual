@@ -32,7 +32,6 @@ import (
 var uiFS embed.FS
 
 const (
-	defaultScenario      = "dualboot-win11-ubuntu"
 	maxSmallBodyBytes    = 1 << 20 // 1 MiB
 	maxPlanBodyBytes     = 4 << 20 // 4 MiB
 	maxBufferedJobEvents = 512
@@ -43,10 +42,11 @@ const (
 // Options configures the local loopback HTTP server and initial disk mode.
 type Options struct {
 	Port      int
-	Demo      bool
-	Scenario  string
 	ImagePath string
 	Version   string
+	// OnExit é chamado quando o servidor pede para o processo encerrar (por
+	// exemplo, depois de reabrir o programa como administrador via UAC).
+	OnExit func()
 }
 
 type jobState struct {
@@ -138,19 +138,20 @@ func (j *jobState) subscribe() ([]model.ProgressEvent, <-chan model.ProgressEven
 
 // Server serves the embedded Portuguese web GUI and authenticated loopback REST/SSE API.
 type Server struct {
-	mu              sync.RWMutex
-	opts            Options
-	token           string
-	version         string
-	mode            string // "simulation", "image", "physical"
-	disks           []model.Disk
-	activeDiskID    string
-	activeScenario  string
-	imagePath       string
-	lastPlan        *model.Plan
-	jobs            map[string]*jobState
-	activeJobID     string
-	createdTempDirs []string
+	mu            sync.RWMutex
+	opts          Options
+	token         string
+	version       string
+	mode          string // "physical", "needs_admin", "unsupported" ou "image" (só via --image)
+	disks         []model.Disk
+	activeDiskID  string
+	imagePath     string
+	physicalError string
+	lastPlan      *model.Plan
+	plans         map[string]*model.Plan // planos gerados pelo servidor, por PlanID
+	planOrder     []string
+	jobs          map[string]*jobState
+	activeJobID   string
 
 	httpServer *http.Server
 	listener   net.Listener
@@ -174,19 +175,16 @@ func New(opts Options) (*Server, error) {
 	if version == "" {
 		version = "dev"
 	}
-	scenario := strings.TrimSpace(opts.Scenario)
-	if scenario == "" {
-		scenario = defaultScenario
-	}
 
 	s := &Server{
 		opts:    opts,
 		token:   tok,
 		version: version,
 		jobs:    make(map[string]*jobState),
+		plans:   make(map[string]*model.Plan),
 	}
 
-	if err := s.initMode(scenario); err != nil {
+	if err := s.initMode(); err != nil {
 		return nil, err
 	}
 
@@ -197,7 +195,7 @@ func New(opts Options) (*Server, error) {
 	return s, nil
 }
 
-func (s *Server) initMode(scenario string) error {
+func (s *Server) initMode() error {
 	if strings.TrimSpace(s.opts.ImagePath) != "" {
 		absPath, disk, err := openAndProbeImage(s.opts.ImagePath, "image-0")
 		if err != nil {
@@ -205,38 +203,55 @@ func (s *Server) initMode(scenario string) error {
 		}
 		s.mode = "image"
 		s.imagePath = absPath
-		s.activeScenario = ""
 		s.disks = []model.Disk{*disk}
 		s.activeDiskID = disk.ID
 		return nil
 	}
 
-	if s.opts.Demo || !win32.WindowsSupported() || !win32.IsAdmin() {
-		demoDisks := engine.GetDemoDisks()
-		activeID := selectScenarioDiskID(demoDisks, scenario)
-		s.mode = "simulation"
-		s.disks = demoDisks
-		s.activeDiskID = activeID
-		s.activeScenario = activeID
+	if !win32.WindowsSupported() {
+		s.mode = "unsupported"
+		s.disks = nil
+		s.activeDiskID = ""
 		return nil
 	}
 
-	disks, err := win32.EnumerateDisks()
-	if err != nil {
-		return fmt.Errorf("server: falha ao enumerar discos físicos: %w", err)
-	}
-	s.mode = "physical"
-	s.disks = disks
-	if len(disks) > 0 {
-		s.activeDiskID = disks[0].ID
-	}
+	// Sem administrador não há discos fictícios: a interface só mostra o botão
+	// para reabrir o programa como administrador.
+	s.loadPhysicalLocked()
 	return nil
 }
 
-func selectScenarioDiskID(disks []model.Disk, scenario string) string {
+// loadPhysicalLocked (re)carrega os discos físicos reais. Exige s.mu travado
+// (ou uso exclusivo durante a inicialização).
+func (s *Server) loadPhysicalLocked() {
+	s.imagePath = ""
+	s.physicalError = ""
+	s.clearPlansLocked()
+	if !win32.IsAdmin() {
+		s.mode = "needs_admin"
+		s.disks = nil
+		s.activeDiskID = ""
+		return
+	}
+	s.mode = "physical"
+	disks, err := win32.EnumerateDisks()
+	if err != nil {
+		s.disks = nil
+		s.activeDiskID = ""
+		s.physicalError = fmt.Sprintf("Falha ao ler os discos físicos: %v", err)
+		return
+	}
+	s.disks = disks
+	s.activeDiskID = pickDefaultPhysicalDisk(disks)
+}
+
+// pickDefaultPhysicalDisk prefere o disco que contém o Windows em execução.
+func pickDefaultPhysicalDisk(disks []model.Disk) string {
 	for _, d := range disks {
-		if d.ID == scenario {
-			return d.ID
+		for _, p := range d.Partitions {
+			if p.IsActiveOS {
+				return d.ID
+			}
 		}
 	}
 	if len(disks) > 0 {
@@ -321,8 +336,7 @@ func (s *Server) Addr() string {
 }
 
 // Shutdown gracefully stops the HTTP server, cancels active background jobs,
-// waits for jobs to settle within ctx, and removes temporary image directories
-// created by POST /api/scenarios/load.
+// and waits for jobs to settle within ctx.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	srv := s.httpServer
@@ -335,8 +349,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}
 		j.mu.Unlock()
 	}
-	tempDirs := append([]string(nil), s.createdTempDirs...)
-	s.createdTempDirs = nil
 	s.mu.Unlock()
 
 	for _, cancel := range cancels {
@@ -356,9 +368,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
-		for _, dir := range tempDirs {
-			_ = os.RemoveAll(dir)
-		}
 	case <-ctx.Done():
 		if srvErr == nil {
 			srvErr = ctx.Err()
@@ -372,9 +381,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	// Authenticated REST API routes
 	mux.HandleFunc("GET /api/status", s.requireToken(false, s.handleStatus))
 	mux.HandleFunc("GET /api/disks", s.requireToken(false, s.handleDisks))
-	mux.HandleFunc("POST /api/scenarios/load", s.requireToken(false, s.handleLoadScenario))
-	mux.HandleFunc("POST /api/image/open", s.requireToken(false, s.handleOpenImage))
 	mux.HandleFunc("POST /api/elevate", s.requireToken(false, s.handleElevate))
+	mux.HandleFunc("POST /api/physical/reload", s.requireToken(false, s.handleReloadPhysical))
 	mux.HandleFunc("POST /api/plan/transfer", s.requireToken(false, s.handlePlanTransfer))
 	mux.HandleFunc("POST /api/plan/resize", s.requireToken(false, s.handlePlanResize))
 	mux.HandleFunc("POST /api/plan/compact", s.requireToken(false, s.handlePlanCompact))
@@ -536,9 +544,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"windows_supported": win32.WindowsSupported(),
 		"version":           s.version,
 		"active_disk_id":    s.activeDiskID,
-		"active_scenario":   s.activeScenario,
 		"image_path":        s.imagePath,
-		"demo_available":    true,
+		"physical_error":    s.physicalError,
 	}
 	s.mu.RUnlock()
 	writeJSON(w, http.StatusOK, resp)
@@ -558,161 +565,6 @@ func (s *Server) handleDisks(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-type loadScenarioRequest struct {
-	Scenario  string `json:"scenario"`
-	RealImage bool   `json:"real_image"`
-}
-
-func (s *Server) handleLoadScenario(w http.ResponseWriter, r *http.Request) {
-	var req loadScenarioRequest
-	if err := decodeJSON(w, r, maxSmallBodyBytes, &req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Requisição inválida: %v", err))
-		return
-	}
-	scenario := strings.TrimSpace(req.Scenario)
-	if scenario == "" {
-		scenario = defaultScenario
-	}
-	if !isValidScenarioName(scenario) {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Cenário desconhecido: %q.", scenario))
-		return
-	}
-
-	s.mu.RLock()
-	if s.activeJobID != "" {
-		s.mu.RUnlock()
-		writeJSONError(w, http.StatusConflict, "Aguarde a conclusão da operação em andamento antes de trocar o cenário.")
-		return
-	}
-	s.mu.RUnlock()
-
-	if req.RealImage {
-		tmpDir, err := os.MkdirTemp("", "partition-manual-*")
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Falha ao criar diretório temporário: %v", err))
-			return
-		}
-		imgPath := filepath.Join(tmpDir, scenario+".img")
-		disk, err := engine.CreateTestDiskImage(imgPath, scenario)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Falha ao criar imagem real: %v", err))
-			return
-		}
-
-		s.mu.Lock()
-		s.createdTempDirs = append(s.createdTempDirs, tmpDir)
-		s.mode = "image"
-		s.imagePath = imgPath
-		s.activeScenario = scenario
-		s.disks = []model.Disk{disk.Clone()}
-		s.activeDiskID = disk.ID
-		s.lastPlan = nil
-		disksCopy := cloneDisks(s.disks)
-		s.mu.Unlock()
-
-		writeJSON(w, http.StatusOK, map[string]any{
-			"mode":       "image",
-			"disk":       disk,
-			"disks":      disksCopy,
-			"image_path": imgPath,
-		})
-		return
-	}
-
-	demoDisks := engine.GetDemoDisks()
-	var selected *model.Disk
-	for i := range demoDisks {
-		if demoDisks[i].ID == scenario {
-			d := demoDisks[i].Clone()
-			selected = &d
-			break
-		}
-	}
-	if selected == nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Cenário de simulação não encontrado: %q.", scenario))
-		return
-	}
-
-	s.mu.Lock()
-	s.mode = "simulation"
-	s.imagePath = ""
-	s.activeScenario = scenario
-	s.disks = cloneDisks(demoDisks)
-	s.activeDiskID = selected.ID
-	s.lastPlan = nil
-	disksCopy := cloneDisks(s.disks)
-	s.mu.Unlock()
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"mode":  "simulation",
-		"disk":  selected,
-		"disks": disksCopy,
-	})
-}
-
-func isValidScenarioName(name string) bool {
-	switch name {
-	case "dualboot-win11-ubuntu", "dual-windows-10-11", "fragmented-nvme-4kn", "win-right-of-linux":
-		return true
-	default:
-		return false
-	}
-}
-
-type openImageRequest struct {
-	Path string `json:"path"`
-}
-
-func (s *Server) handleOpenImage(w http.ResponseWriter, r *http.Request) {
-	var req openImageRequest
-	if err := decodeJSON(w, r, maxSmallBodyBytes, &req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Requisição inválida: %v", err))
-		return
-	}
-	path := strings.TrimSpace(req.Path)
-	if path == "" {
-		writeJSONError(w, http.StatusBadRequest, "Informe o caminho de uma imagem .img ou .raw.")
-		return
-	}
-	ext := strings.ToLower(filepath.Ext(path))
-	if ext != ".img" && ext != ".raw" {
-		writeJSONError(w, http.StatusBadRequest, "Apenas arquivos de imagem com extensão .img ou .raw são aceitos.")
-		return
-	}
-
-	s.mu.RLock()
-	if s.activeJobID != "" {
-		s.mu.RUnlock()
-		writeJSONError(w, http.StatusConflict, "Aguarde a conclusão da operação em andamento antes de abrir outra imagem.")
-		return
-	}
-	s.mu.RUnlock()
-
-	absPath, disk, err := openAndProbeImage(path, "image-0")
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	s.mu.Lock()
-	s.mode = "image"
-	s.imagePath = absPath
-	s.activeScenario = ""
-	s.disks = []model.Disk{disk.Clone()}
-	s.activeDiskID = disk.ID
-	s.lastPlan = nil
-	disksCopy := cloneDisks(s.disks)
-	s.mu.Unlock()
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"mode":       "image",
-		"disk":       disk,
-		"disks":      disksCopy,
-		"image_path": absPath,
-	})
-}
-
 func (s *Server) handleElevate(w http.ResponseWriter, r *http.Request) {
 	if err := win32.RelaunchElevated(); err != nil {
 		status := http.StatusInternalServerError
@@ -729,8 +581,39 @@ func (s *Server) handleElevate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"elevating": true,
-		"message":   "Solicitação de elevação UAC enviada.",
+		"message":   "O programa foi reaberto como administrador em uma nova janela. Esta janela pode ser fechada.",
 	})
+	// A nova instância (elevada) abre a própria janela; esta instância sem
+	// privilégios encerra para não ficarem duas versões rodando ao mesmo tempo.
+	if s.opts.OnExit != nil {
+		go func() {
+			time.Sleep(750 * time.Millisecond)
+			s.opts.OnExit()
+		}()
+	}
+}
+
+// handleReloadPhysical volta para os discos reais (ou os relê do zero).
+func (s *Server) handleReloadPhysical(w http.ResponseWriter, r *http.Request) {
+	if !win32.WindowsSupported() {
+		writeJSONError(w, http.StatusNotImplemented, "Discos físicos só podem ser acessados no Windows.")
+		return
+	}
+	s.mu.Lock()
+	if s.activeJobID != "" {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "Aguarde a conclusão da operação em andamento.")
+		return
+	}
+	s.loadPhysicalLocked()
+	resp := map[string]any{
+		"mode":           s.mode,
+		"disks":          cloneDisks(s.disks),
+		"active_disk_id": s.activeDiskID,
+		"physical_error": s.physicalError,
+	}
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, resp)
 }
 
 type transferAPIRequest struct {
@@ -852,10 +735,11 @@ func (s *Server) handlePlanVerify(w http.ResponseWriter, r *http.Request) {
 }
 
 type applyRequest struct {
-	Plan         model.Plan `json:"plan"`
-	PlanHash     string     `json:"plan_hash"`
-	ConfirmText  string     `json:"confirm_text,omitempty"`
-	AllowOffline bool       `json:"allow_offline,omitempty"`
+	PlanID       string      `json:"plan_id"`
+	PlanHash     string      `json:"plan_hash"`
+	Plan         *model.Plan `json:"plan,omitempty"` // legado: ignorado quando plan_id é informado
+	ConfirmText  string      `json:"confirm_text,omitempty"`
+	AllowOffline bool        `json:"allow_offline,omitempty"`
 }
 
 func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
@@ -865,13 +749,27 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	plan := req.Plan
+	var plan model.Plan
+	planID := strings.TrimSpace(req.PlanID)
+	if planID == "" && req.Plan != nil {
+		planID = strings.TrimSpace(req.Plan.PlanID)
+	}
+	s.mu.RLock()
+	stored, ok := s.plans[planID]
+	if ok {
+		plan = *clonePlan(stored)
+	}
+	s.mu.RUnlock()
+	if !ok {
+		writeJSONError(w, http.StatusConflict, "Este plano não está mais disponível (o disco foi atualizado ou o programa foi reiniciado). Gere o plano novamente.")
+		return
+	}
 	if err := planner.VerifyPlan(&plan); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Plano rejeitado pela verificação formal: %v", err))
 		return
 	}
 	if req.PlanHash == "" || subtle.ConstantTimeCompare([]byte(plan.PlanHash), []byte(req.PlanHash)) != 1 {
-		writeJSONError(w, http.StatusBadRequest, "Hash do plano divergente. Gere e revise o plano novamente antes de aplicar.")
+		writeJSONError(w, http.StatusConflict, "O plano mudou desde que foi exibido. Revise o plano atualizado e aplique novamente.")
 		return
 	}
 	if plan.ExecutionMode == model.ExecOfflinePreOSRequired && !req.AllowOffline {
@@ -896,6 +794,18 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	if mode == "physical" && !strings.EqualFold(strings.TrimSpace(req.ConfirmText), confirmPhrase) {
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Para modificar um disco físico, digite exatamente %s.", confirmPhrase))
+		return
+	}
+	if mode == "physical" {
+		if name := runningWindowsMovedBy(&plan); name != "" {
+			s.mu.Unlock()
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("Este plano move o início da partição do Windows que está rodando agora (%s). Isso não pode ser feito com o Windows ligado. Escolha outra combinação (por exemplo, usar o espaço livre que já existe) ou execute o programa a partir de um pendrive WinPE.", name))
+			return
+		}
+	}
+	if mode != "image" && mode != "physical" {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "Nenhum disco está carregado para aplicar o plano.")
 		return
 	}
 	if mode == "image" && imagePath == "" {
@@ -930,14 +840,33 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 			s.runPhysicalJob(jobCtx, job, disk, planCopy, req.AllowOffline)
 		case "image":
 			s.runImageJob(jobCtx, job, imagePath, disk, planCopy, req.AllowOffline)
-		default:
-			s.runSimulatedJob(jobCtx, job, disk, planCopy)
 		}
 	}()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"job_id": jobID,
 	})
+}
+
+// runningWindowsMovedBy devolve o nome da partição do Windows em execução se o
+// plano precisar movê-la (impossível com o sistema ligado), ou "".
+func runningWindowsMovedBy(plan *model.Plan) string {
+	active := make(map[string]string)
+	for _, p := range plan.BeforeDisk.Partitions {
+		if p.IsActiveOS && !plan.BeforeDisk.IsSimulated {
+			active[p.ID] = p.DisplayName()
+		}
+	}
+	for _, op := range plan.Operations {
+		name, ok := active[op.PartitionID]
+		if !ok {
+			continue
+		}
+		if op.Type == model.OpMove || op.NewStartLBA != op.OldStartLBA {
+			return name
+		}
+	}
+	return ""
 }
 
 func (s *Server) runPhysicalJob(ctx context.Context, job *jobState, disk model.Disk, plan *model.Plan, allowOffline bool) {
@@ -974,6 +903,16 @@ func (s *Server) runPhysicalJob(ctx context.Context, job *jobState, disk model.D
 			}
 		},
 	})
+	_ = dev.Close()
+	// Relê os discos (com sucesso ou falha) para a interface mostrar o estado
+	// real atual, e descarta planos gerados sobre o layout antigo.
+	s.mu.Lock()
+	if refreshed, enumErr := win32.EnumerateDisks(); enumErr == nil {
+		s.disks = refreshed
+	}
+	s.clearPlansLocked()
+	s.mu.Unlock()
+
 	if execErr != nil {
 		job.publish(model.ProgressEvent{
 			JobID:      job.id,
@@ -984,13 +923,6 @@ func (s *Server) runPhysicalJob(ctx context.Context, job *jobState, disk model.D
 			Done:       true,
 		})
 		return
-	}
-
-	if refreshed, enumErr := win32.EnumerateDisks(); enumErr == nil {
-		s.mu.Lock()
-		s.disks = refreshed
-		s.lastPlan = nil
-		s.mu.Unlock()
 	}
 
 	job.publish(model.ProgressEvent{
@@ -1033,10 +965,7 @@ func (s *Server) runImageJob(ctx context.Context, job *jobState, imagePath strin
 	if prevDisk.LogicalSectorSize > 0 && chunkSize%prevDisk.LogicalSectorSize != 0 {
 		chunkSize = prevDisk.LogicalSectorSize * 128
 	}
-	journalPath := filepath.Join(filepath.Dir(imagePath), fmt.Sprintf(".journal-%s.json", job.id))
-	if !s.isCreatedTempDir(filepath.Dir(imagePath)) {
-		journalPath = defaultJournalPath(plan.PlanID, job.id)
-	}
+	journalPath := defaultJournalPath(plan.PlanID, job.id)
 
 	_, execErr := engine.ExecutePlan(ctx, dev, plan, engine.ExecOptions{
 		JournalPath:           journalPath,
@@ -1079,7 +1008,7 @@ func (s *Server) runImageJob(ctx context.Context, job *jobState, imagePath strin
 
 	s.mu.Lock()
 	s.replaceDiskLocked(*updated)
-	s.lastPlan = nil
+	s.clearPlansLocked()
 	s.mu.Unlock()
 
 	job.publish(model.ProgressEvent{
@@ -1092,143 +1021,6 @@ func (s *Server) runImageJob(ctx context.Context, job *jobState, imagePath strin
 		BytesCopied: plan.TotalBytesToCopy,
 		TotalBytes:  plan.TotalBytesToCopy,
 		Message:     "Plano aplicado e tabela de partições relida da imagem .img.",
-		Done:        true,
-	})
-}
-
-func (s *Server) runSimulatedJob(ctx context.Context, job *jobState, disk model.Disk, plan *model.Plan) {
-	ops := plan.Operations
-	totalSteps := len(ops)
-	totalBytes := plan.TotalBytesToCopy
-
-	if totalSteps == 0 {
-		s.mu.Lock()
-		after := finalizeDiskState(plan.AfterDisk)
-		s.replaceDiskLocked(after)
-		s.lastPlan = nil
-		s.mu.Unlock()
-
-		job.publish(model.ProgressEvent{
-			JobID:       job.id,
-			StepNumber:  0,
-			TotalSteps:  0,
-			Phase:       "done",
-			Percent:     100,
-			StepPercent: 100,
-			Message:     "Nenhuma alteração necessária no layout.",
-			Done:        true,
-		})
-		return
-	}
-
-	var copiedBefore uint64
-	for i, op := range ops {
-		select {
-		case <-ctx.Done():
-			job.publish(model.ProgressEvent{
-				JobID:      job.id,
-				StepNumber: op.StepNumber,
-				TotalSteps: totalSteps,
-				Phase:      "canceled",
-				Message:    "Operação cancelada.",
-				Error:      ctx.Err().Error(),
-				Done:       true,
-			})
-			return
-		default:
-		}
-
-		subSteps := 1
-		if op.Type == model.OpMove {
-			subSteps = 4
-		}
-		for sIdx := 1; sIdx <= subSteps; sIdx++ {
-			stepPct := float64(sIdx) / float64(subSteps) * 100.0
-			curCopied := copiedBefore
-			if op.Type == model.OpMove {
-				curCopied += op.BytesToCopy * uint64(sIdx) / uint64(subSteps)
-			}
-			var pct float64
-			if totalBytes > 0 {
-				pct = float64(curCopied) / float64(totalBytes) * 100.0
-			} else {
-				pct = (float64(i) + stepPct/100.0) / float64(totalSteps) * 100.0
-			}
-			if pct > 99.5 {
-				pct = 99.5
-			}
-
-			phase := "applying"
-			msg := describeSimulatedOp(op)
-			if op.Type == model.OpMove {
-				phase = "copying"
-				msg = fmt.Sprintf("Movendo %s (%s) — %.0f%%", op.PartitionLabel, copyDirLabel(op.CopyDirection), stepPct)
-			}
-			job.publish(model.ProgressEvent{
-				JobID:          job.id,
-				StepNumber:     op.StepNumber,
-				TotalSteps:     totalSteps,
-				OperationType:  op.Type,
-				PartitionLabel: op.PartitionLabel,
-				Phase:          phase,
-				Percent:        pct,
-				StepPercent:    stepPct,
-				BytesCopied:    curCopied,
-				TotalBytes:     totalBytes,
-				SpeedMBps:      simulatedSpeedMBps(disk),
-				Message:        msg,
-			})
-			select {
-			case <-ctx.Done():
-				job.publish(model.ProgressEvent{
-					JobID:      job.id,
-					StepNumber: op.StepNumber,
-					TotalSteps: totalSteps,
-					Phase:      "canceled",
-					Message:    "Operação cancelada.",
-					Error:      ctx.Err().Error(),
-					Done:       true,
-				})
-				return
-			case <-time.After(45 * time.Millisecond):
-			}
-		}
-		if op.Type == model.OpMove {
-			copiedBefore += op.BytesToCopy
-		}
-	}
-
-	if len(plan.TrimRangesAfterCommit) > 0 && disk.IsSSD && disk.TrimSupported {
-		job.publish(model.ProgressEvent{
-			JobID:       job.id,
-			StepNumber:  totalSteps,
-			TotalSteps:  totalSteps,
-			Phase:       "trim",
-			Percent:     99.8,
-			StepPercent: 100,
-			BytesCopied: totalBytes,
-			TotalBytes:  totalBytes,
-			Message:     fmt.Sprintf("Emitindo TRIM/UNMAP em %d faixa(s) livre(s)...", len(plan.TrimRangesAfterCommit)),
-		})
-		time.Sleep(40 * time.Millisecond)
-	}
-
-	updated := finalizeDiskState(plan.AfterDisk)
-	s.mu.Lock()
-	s.replaceDiskLocked(updated)
-	s.lastPlan = nil
-	s.mu.Unlock()
-
-	job.publish(model.ProgressEvent{
-		JobID:       job.id,
-		StepNumber:  totalSteps,
-		TotalSteps:  totalSteps,
-		Phase:       "done",
-		Percent:     100,
-		StepPercent: 100,
-		BytesCopied: totalBytes,
-		TotalBytes:  totalBytes,
-		Message:     "Simulação concluída com sucesso. Layout atualizado na prévia.",
 		Done:        true,
 	})
 }
@@ -1310,7 +1102,6 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	requestedDiskID := strings.TrimSpace(r.URL.Query().Get("disk_id"))
 	s.mu.RLock()
 	mode := s.mode
-	activeScenario := s.activeScenario
 	imagePath := s.imagePath
 	version := s.version
 	disk, err := s.findDiskLocked(requestedDiskID)
@@ -1348,7 +1139,6 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 			"is_admin":          win32.IsAdmin(),
 			"windows_supported": win32.WindowsSupported(),
 			"version":           version,
-			"active_scenario":   activeScenario,
 			"image_path":        imagePath,
 		},
 		"disk":              disk,
@@ -1406,22 +1196,36 @@ func (s *Server) replaceDiskLocked(updated model.Disk) {
 	s.activeDiskID = updated.ID
 }
 
+const maxStoredPlans = 64
+
+// storePlan guarda a cópia exata (gerada pelo servidor) de cada plano. A
+// aplicação usa sempre essa cópia, nunca o JSON devolvido pelo navegador: os
+// atributos GPT são uint64 e o JavaScript arredonda valores acima de 2^53
+// (ex.: WinRE 0x8000000000000001), o que alterava o hash do plano.
 func (s *Server) storePlan(plan *model.Plan) {
+	if plan == nil {
+		return
+	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.lastPlan = clonePlan(plan)
-	s.mu.Unlock()
+	if plan.PlanID == "" {
+		return
+	}
+	if _, exists := s.plans[plan.PlanID]; !exists {
+		s.planOrder = append(s.planOrder, plan.PlanID)
+	}
+	s.plans[plan.PlanID] = clonePlan(plan)
+	for len(s.planOrder) > maxStoredPlans {
+		delete(s.plans, s.planOrder[0])
+		s.planOrder = s.planOrder[1:]
+	}
 }
 
-func (s *Server) isCreatedTempDir(dir string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	clean := filepath.Clean(dir)
-	for _, d := range s.createdTempDirs {
-		if filepath.Clean(d) == clean {
-			return true
-		}
-	}
-	return false
+func (s *Server) clearPlansLocked() {
+	s.lastPlan = nil
+	s.plans = make(map[string]*model.Plan)
+	s.planOrder = nil
 }
 
 func openAndProbeImage(rawPath, defaultID string) (string, *model.Disk, error) {
@@ -1630,38 +1434,6 @@ func formatBytesPT(b uint64) string {
 	default:
 		return fmt.Sprintf("%d B", b)
 	}
-}
-
-func describeSimulatedOp(op model.Operation) string {
-	switch op.Type {
-	case model.OpShrink:
-		return fmt.Sprintf("Reduzindo %s...", op.PartitionLabel)
-	case model.OpExtend:
-		return fmt.Sprintf("Expandindo %s...", op.PartitionLabel)
-	case model.OpMove:
-		return fmt.Sprintf("Movendo %s...", op.PartitionLabel)
-	case model.OpTrimGap:
-		return fmt.Sprintf("Agendando TRIM em %s...", op.PartitionLabel)
-	default:
-		return fmt.Sprintf("Executando etapa %d...", op.StepNumber)
-	}
-}
-
-func copyDirLabel(dir model.CopyDirection) string {
-	if dir == model.CopyBackward {
-		return "trás — seguro p/ sobreposição"
-	}
-	return "frente"
-}
-
-func simulatedSpeedMBps(d model.Disk) float64 {
-	if d.MediaType == model.MediaNVMESSD || d.BusType == model.BusNVMe {
-		return 1500
-	}
-	if d.MediaType == model.MediaSATASSD || d.IsSSD {
-		return 420
-	}
-	return 115
 }
 
 func defaultJournalPath(planID, jobID string) string {

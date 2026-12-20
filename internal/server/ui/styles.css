@@ -170,12 +170,6 @@ html, body {
   border: 1px solid transparent;
 }
 
-.mode-simulation {
-  background: var(--accent-tint);
-  color: var(--accent);
-  border-color: #BFDBFE;
-}
-
 .mode-image {
   background: #F0FDFA;
   color: #0F766E;
@@ -186,6 +180,10 @@ html, body {
   background: var(--warn-bg);
   color: var(--warn-text);
   border-color: var(--warn-border);
+}
+
+.admin-status:empty {
+  display: none;
 }
 
 .admin-status {
@@ -206,6 +204,16 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 20px;
+}
+
+#workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+#workspace.hidden {
+  display: none;
 }
 
 .section-block {
@@ -1401,4 +1409,24 @@ html, body {
   .compare-label {
     text-align: left;
   }
+}
+
+/* Shown instead of the workspace when the program can't read disks yet
+   (not elevated, or not running on Windows). */
+.gate-panel {
+  max-width: 640px;
+  margin: 48px auto;
+  text-align: center;
+  padding: 32px;
+}
+
+.gate-text {
+  margin: 12px 0 24px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.gate-actions {
+  display: flex;
+  justify-content: center;
 }

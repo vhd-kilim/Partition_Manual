@@ -91,6 +91,13 @@ go run ./tools/mkimage -scenario fragmented-nvme-4kn -out "$IMG4K"
 "$BIN" plan compact --image "$IMG4K" --realign=true --out "$PLAN4K"
 "$BIN" verify --plan "$PLAN4K"
 
+# E2E Modo Pré-OS (Windows ativo à direita do Linux -> offline_preos_required)
+IMG_PREOS="${WORKDIR}/win_right.img"
+PLAN_PREOS="${WORKDIR}/win_right.plan.json"
+go run ./tools/mkimage -scenario win-right-of-linux -out "$IMG_PREOS"
+"$BIN" plan transfer --image "$IMG_PREOS" --source p3 --target p2 --amount-mb 8 --out "$PLAN_PREOS"
+"$BIN" preos-run --plan "$PLAN_PREOS" --image "$IMG_PREOS" --no-countdown --no-reboot
+
 rm -rf "$WORKDIR"
 ```
 
@@ -106,11 +113,11 @@ go run ./tools/mkimage -scenario dualboot-win11-ubuntu -out /tmp/dualboot.img
 O servidor imprime na saída padrão:
 
 ```text
-Partition Manual v1.1.0 iniciado.
+Partition Manual v1.2.0 iniciado.
 URL: http://127.0.0.1:<PORTA>/?token=<TOKEN_HEX_64>
 ```
 
-Para consultar `GET /api/audit` (autenticado por `X-Session-Token` ou `Authorization: Bearer`):
+Para consultar `GET /api/audit` ou `GET /api/preos/status` (autenticados por `X-Session-Token` ou `Authorization: Bearer`):
 
 ```bash
 curl -fsS \
@@ -130,7 +137,7 @@ curl -fsS \
     "arch": "amd64",
     "is_admin": false,
     "windows_supported": false,
-    "version": "1.1.0",
+    "version": "1.2.0",
     "image_path": "/tmp/dualboot.img"
   },
   "disk": {

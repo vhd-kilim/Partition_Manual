@@ -69,6 +69,8 @@
     eventSource: null,
     busy: false,
     toastTimer: null,
+    preosStatus: null,
+    modalAction: 'apply', // 'apply' | 'preos'
   };
 
   const el = (id) => document.getElementById(id);
@@ -592,26 +594,30 @@
 
     el('transfer-unit-label').textContent = uName;
     el('resize-unit-label').textContent = uName;
+    el('move-unit-label').textContent = uName;
 
     const srcSel = el('transfer-source');
     const dstSel = el('transfer-target');
     const rszSel = el('resize-partition');
+    const movSel = el('move-partition');
     const cmpSel = el('compact-after');
 
     const prevSrc = srcSel.value;
     const prevDst = dstSel.value;
     const prevRsz = rszSel.value;
+    const prevMov = movSel.value;
     const prevCmp = cmpSel.value;
 
     clearNode(srcSel);
     clearNode(dstSel);
     clearNode(rszSel);
+    clearNode(movSel);
     clearNode(cmpSel);
     cmpSel.appendChild(new Option('Otimizar automaticamente (menor cópia de dados)', ''));
 
     // Only partitions a person would actually want to grow or shrink.
-    // EFI, MSR, recovery and swap stay out of the pickers (the planner still
-    // moves them when needed).
+    // EFI, MSR, recovery and swap stay out of the transfer/resize pickers (the planner still
+    // moves them when needed). The Move tab allows picking any partition for full disk control.
     const userParts = parts.filter(isUserPartition);
     const pickable = userParts.length ? userParts : parts;
     for (const p of pickable) {
@@ -621,14 +627,15 @@
       rszSel.appendChild(new Option(label, p.id));
     }
     for (const p of parts) {
+      const label = `${partDisplayName(p)} — ${formatBytes(p.size_bytes)}`;
+      movSel.appendChild(new Option(label, p.id));
       cmpSel.appendChild(new Option(`Após ${partDisplayName(p)}`, p.id));
     }
 
     const byId = (id) => pickable.find((p) => p.id === id);
+    const anyById = (id) => parts.find((p) => p.id === id);
 
     if (applySmartDefaults || !byId(prevSrc) || !byId(prevDst) || prevSrc === prevDst) {
-      // Default: take space from the running Windows (or the biggest
-      // partition) and give it to another OS / data partition.
       const bySizeDesc = pickable.slice().sort((a, b) => b.size_bytes - a.size_bytes);
       const srcPick = pickable.find((p) => p.is_active_os) || bySizeDesc[0] || null;
       const others = pickable.filter((p) => !srcPick || p.id !== srcPick.id);
@@ -651,12 +658,20 @@
       rszSel.value = prevRsz;
     }
 
-    if (!applySmartDefaults && prevCmp && byId(prevCmp)) {
+    if (applySmartDefaults || !anyById(prevMov)) {
+      const movPick = byId(srcSel.value) || pickable[0] || parts[0];
+      if (movPick) movSel.value = movPick.id;
+    } else {
+      movSel.value = prevMov;
+    }
+
+    if (!applySmartDefaults && prevCmp && anyById(prevCmp)) {
       cmpSel.value = prevCmp;
     }
 
     syncTransferBounds(applySmartDefaults);
     syncResizeControls(applySmartDefaults);
+    syncMoveControls(applySmartDefaults);
   }
 
   function isUserPartition(p) {
@@ -770,9 +785,48 @@
       `Tamanho atual: ${formatBytes(p.size_bytes)} · Usado: ${p.used_known ? formatBytes(p.used_bytes) : 'Desconhecido'} · Livre no disco: ${formatBytes(freeTotal)}`;
   }
 
+  function syncMoveControls(resetValue) {
+    const disk = activeDisk();
+    if (!disk) return;
+    const parts = topLevelPartitions(disk);
+    const p = parts.find((x) => x.id === el('move-partition').value);
+    if (!p) return;
+
+    const logSize = disk.logical_sector_size || 512;
+    const uBytes = unitBytes(disk);
+    const uName = unitName(disk);
+    const minStartBytes = (disk.first_usable_lba || 0) * logSize;
+    const lastUsableBytes = ((disk.last_usable_lba || 0) + 1) * logSize;
+    const maxStartBytes = Math.max(minStartBytes, lastUsableBytes - p.size_bytes);
+
+    const minUnits = Math.max(1, Math.ceil(minStartBytes / uBytes));
+    const maxUnits = Math.max(minUnits, Math.floor(maxStartBytes / uBytes));
+    const curStartBytes = p.start_lba * logSize;
+    const curUnits = Math.min(maxUnits, Math.max(minUnits, Math.round(curStartBytes / uBytes)));
+
+    const slider = el('move-slider');
+    const num = el('move-start-input');
+    slider.min = String(minUnits);
+    slider.max = String(maxUnits);
+    num.min = String(minUnits);
+    num.max = String(maxUnits);
+
+    let val = parseInt(num.value, 10);
+    if (resetValue || !Number.isFinite(val) || val < minUnits || val > maxUnits) {
+      val = curUnits;
+    }
+    slider.value = String(val);
+    num.value = String(val);
+
+    el('move-min-label').textContent = `Início: ${minUnits} ${uName}`;
+    el('move-max-label').textContent = `Máximo: ${maxUnits} ${uName}`;
+    el('move-partition-hint').textContent =
+      `Posição atual: ${formatBytes(curStartBytes)} (LBA ${p.start_lba}) · Tamanho: ${formatBytes(p.size_bytes)}`;
+  }
+
   function setActiveTab(tab) {
     state.activeTab = tab;
-    for (const name of ['transfer', 'resize', 'compact']) {
+    for (const name of ['transfer', 'resize', 'compact', 'move']) {
       const btn = el(`tab-${name}`);
       const panel = el(`panel-${name}`);
       const active = name === tab;
@@ -800,6 +854,7 @@
     if (!disk || state.busy) return;
 
     const uBytes = unitBytes(disk);
+    const logSize = disk.logical_sector_size || 512;
     let endpoint = '';
     let body = null;
 
@@ -833,6 +888,17 @@
         new_size_bytes: sizeUnits * uBytes,
         allow_moving_system_partitions: el('resize-allow-system').checked,
         prefer_online_mode: true,
+      };
+    } else if (state.activeTab === 'move') {
+      const pid = el('move-partition').value;
+      const startUnits = parseInt(el('move-start-input').value, 10);
+      if (!pid || !Number.isFinite(startUnits) || startUnits < 0) return;
+      endpoint = '/api/plan/move';
+      body = {
+        disk_id: disk.id,
+        partition_id: pid,
+        target_start_lba: Math.floor((startUnits * uBytes) / logSize),
+        allow_auto_shift_neighbors: el('move-auto-shift').checked,
       };
     } else {
       endpoint = '/api/plan/compact';
@@ -875,6 +941,8 @@
 
     el('btn-export-plan').disabled = true;
     el('btn-apply').disabled = true;
+    el('btn-schedule-preos').disabled = true;
+    el('btn-schedule-preos').classList.add('hidden');
 
     const disk = activeDisk();
     if (disk) {
@@ -1051,7 +1119,104 @@
 
     const canExport = Boolean(plan && plan.plan_hash);
     el('btn-export-plan').disabled = !canExport;
-    el('btn-apply').disabled = !(plan.verified && ops.length > 0 && !state.busy);
+
+    const needsOffline = plan.execution_mode === 'offline_preos_required';
+    const isPhysical = state.mode === 'physical';
+    const preosBtn = el('btn-schedule-preos');
+    const applyBtn = el('btn-apply');
+
+    // Update readiness summary inside offline banner when visible
+    if (needsOffline) {
+      renderPreOSOfflineDetails();
+    }
+
+    const canRun = Boolean(plan.verified && ops.length > 0 && !state.busy);
+    if (isPhysical) {
+      preosBtn.classList.remove('hidden');
+      preosBtn.disabled = !canRun;
+      if (needsOffline) {
+        applyBtn.disabled = true;
+        applyBtn.className = 'btn btn-secondary';
+        preosBtn.className = 'btn btn-primary';
+      } else {
+        applyBtn.disabled = !canRun;
+        applyBtn.className = 'btn btn-primary';
+        preosBtn.className = 'btn btn-secondary';
+      }
+    } else {
+      preosBtn.classList.add('hidden');
+      preosBtn.disabled = true;
+      applyBtn.className = 'btn btn-primary';
+      applyBtn.disabled = !canRun;
+    }
+  }
+
+  function renderPreOSOfflineDetails() {
+    const sumEl = el('preos-readiness-summary');
+    const listEl = el('preos-blocking-list');
+    if (!sumEl || !listEl) return;
+    clearNode(listEl);
+    const p = state.preosStatus;
+    if (!p) {
+      sumEl.textContent = 'Verificando requisitos do Modo Pré-OS...';
+      listEl.classList.add('hidden');
+      return;
+    }
+    if (!p.supported) {
+      sumEl.textContent = 'Ambiente atual não é Windows: o agendamento WinRE/BCD está disponível apenas no Windows 10/11.';
+      listEl.classList.add('hidden');
+      return;
+    }
+    const freeMiB = Math.round((p.staging_free_bytes || 0) / ONE_MIB);
+    const fw = (p.firmware_type || 'unknown').toUpperCase();
+    const bl = p.bitlocker_active ? 'ATIVO (suspender antes)' : 'Inativo/OK';
+    sumEl.textContent = `Firmware: ${fw} · WinRE: ${p.winre_path ? 'OK' : 'ausente'} · Espaço livre (${p.staging_drive || 'C:'}): ${freeMiB} MiB · BitLocker: ${bl}`;
+
+    const issues = Array.isArray(p.blocking_issues) ? p.blocking_issues : [];
+    if (issues.length > 0) {
+      for (const msg of issues) {
+        listEl.appendChild(makeEl('li', '', msg));
+      }
+      listEl.classList.remove('hidden');
+    } else {
+      listEl.classList.add('hidden');
+    }
+  }
+
+  function renderPreOSBanners() {
+    const p = state.preosStatus;
+    const pendingBanner = el('preos-pending-banner');
+    const resultBanner = el('preos-result-banner');
+
+    if (p && p.pending) {
+      el('preos-pending-text').textContent =
+        `${p.pending.goal_summary || p.pending.plan_id} (SHA-256: ${(p.pending.plan_hash || '').slice(0, 12)}…). O Windows entrará uma única vez no Modo Pré-OS e voltará automaticamente ao terminar.`;
+      pendingBanner.classList.remove('hidden');
+    } else {
+      pendingBanner.classList.add('hidden');
+    }
+
+    if (p && p.last_result) {
+      const r = p.last_result;
+      resultBanner.className = `alert preos-banner ${r.success ? 'alert-success' : 'alert-danger'}`;
+      el('preos-result-title').textContent = r.success
+        ? 'Último Modo Pré-OS concluído com sucesso'
+        : 'Último Modo Pré-OS terminou com erro';
+      el('preos-result-text').textContent = r.success
+        ? `${r.goal_summary || r.plan_id} — ${r.steps_completed} etapas concluídas, ${formatBytes(r.bytes_copied || 0)} movidos.`
+        : (r.error || 'Verifique o log abaixo para detalhes.');
+      const logWrap = el('preos-result-log-wrap');
+      const logPre = el('preos-result-log');
+      if (Array.isArray(r.log_lines) && r.log_lines.length > 0) {
+        logPre.textContent = r.log_lines.join('\n');
+        logWrap.classList.remove('hidden');
+      } else {
+        logWrap.classList.add('hidden');
+      }
+      resultBanner.classList.remove('hidden');
+    } else {
+      resultBanner.classList.add('hidden');
+    }
   }
 
   function renderPartitionTable() {
@@ -1114,6 +1279,8 @@
 
     el('btn-export-plan').disabled = true;
     el('btn-apply').disabled = true;
+    el('btn-schedule-preos').disabled = true;
+    el('btn-schedule-preos').classList.add('hidden');
 
     const disk = activeDisk();
     if (disk) {
@@ -1140,6 +1307,7 @@
 
   function renderAll(applySmartDefaults = false, autoPlan = true) {
     updateHeader();
+    renderPreOSBanners();
     renderDiskSelector();
     const hasDisk = Boolean(activeDisk());
     for (const id of ['current-map-section', 'workbench', 'plan-panel', 'audit-section']) {
@@ -1172,13 +1340,15 @@
   }
 
   async function refreshStatusAndDisks() {
-    const [status, disksResp] = await Promise.all([
+    const [status, disksResp, preosResp] = await Promise.all([
       apiFetch('/api/status'),
       apiFetch('/api/disks'),
+      apiFetch('/api/preos/status').catch(() => null),
     ]);
     state.status = status;
     state.mode = disksResp.mode || status.mode;
     state.disks = Array.isArray(disksResp.disks) ? disksResp.disks : [];
+    state.preosStatus = preosResp;
     if (!state.disks.some((d) => d.id === state.activeDiskId)) {
       state.activeDiskId = disksResp.active_disk_id || (state.disks[0] && state.disks[0].id) || '';
     }
@@ -1248,15 +1418,26 @@
     showToast('Plano JSON exportado.', 'ok');
   }
 
-  function openConfirmModal() {
+  function openConfirmModal(action = 'apply') {
     const plan = state.currentPlan;
     if (!plan || !plan.verified) return;
+    state.modalAction = action;
+
+    const isPreOS = action === 'preos';
+    el('confirm-modal-title').textContent = isPreOS
+      ? 'Agendar no Modo Pré-OS (ao reiniciar)'
+      : 'Confirmar Aplicação do Plano';
+    el('btn-modal-confirm').textContent = isPreOS
+      ? 'Confirmar e Agendar Pré-OS'
+      : 'Confirmar e Executar';
 
     el('confirm-summary').textContent =
       `${plan.goal_summary} (${plan.operations.length} etapas, ${formatBytes(plan.total_bytes_to_copy || 0)} a copiar).`;
 
     const warn = el('confirm-mode-warning');
-    if (state.mode === 'image') {
+    if (isPreOS) {
+      warn.textContent = 'O programa copiará o Winre.wim para uma imagem temporária em RAM, incluirá o executável + plano verificado (SHA-256) e agendará UMA única inicialização (bcdedit /bootsequence). Nenhuma partição será alterada agora — só após você reiniciar.';
+    } else if (state.mode === 'image') {
       warn.textContent = 'As operações serão gravadas no arquivo de imagem aberto, com journal transacional e releitura da tabela de partições.';
     } else {
       warn.textContent = 'ATENÇÃO: as alterações serão gravadas no disco de verdade. Faça backup dos seus arquivos importantes antes de continuar e não desligue o computador durante a operação.';
@@ -1265,7 +1446,7 @@
     const offlineWrap = el('confirm-offline-wrap');
     const offlineCheck = el('confirm-offline-check');
     offlineCheck.checked = false;
-    if (plan.execution_mode === 'offline_preos_required') {
+    if (!isPreOS && plan.execution_mode === 'offline_preos_required') {
       offlineWrap.classList.remove('hidden');
     } else {
       offlineWrap.classList.add('hidden');
@@ -1274,14 +1455,14 @@
     const physWrap = el('confirm-physical-wrap');
     const physInput = el('confirm-input');
     physInput.value = '';
-    if (state.mode === 'physical') {
+    if (state.mode === 'physical' || isPreOS) {
       physWrap.classList.remove('hidden');
     } else {
       physWrap.classList.add('hidden');
     }
 
     el('confirm-modal').classList.remove('hidden');
-    if (state.mode === 'physical') {
+    if (state.mode === 'physical' || isPreOS) {
       physInput.focus();
     }
   }
@@ -1293,8 +1474,9 @@
   async function submitApply() {
     const plan = state.currentPlan;
     if (!plan) return;
+    const isPreOS = state.modalAction === 'preos';
 
-    const needsOffline = plan.execution_mode === 'offline_preos_required';
+    const needsOffline = !isPreOS && plan.execution_mode === 'offline_preos_required';
     const allowOffline = el('confirm-offline-check').checked;
     if (needsOffline && !allowOffline) {
       showToast('Confirme a ciência de execução offline Pré-OS para continuar.', 'error');
@@ -1302,32 +1484,32 @@
     }
 
     const confirmText = el('confirm-input').value.trim();
-    if (state.mode === 'physical' && confirmText.toUpperCase() !== 'CONFIRMAR') {
-      showToast('Digite exatamente CONFIRMAR para aplicar no disco físico.', 'error');
+    if ((state.mode === 'physical' || isPreOS) && confirmText.toUpperCase() !== 'CONFIRMAR') {
+      showToast(`Digite exatamente CONFIRMAR para ${isPreOS ? 'agendar no Modo Pré-OS' : 'aplicar no disco físico'}.`, 'error');
       return;
     }
 
     closeConfirmModal();
     state.busy = true;
     el('btn-apply').disabled = true;
+    el('btn-schedule-preos').disabled = true;
 
     const progPanel = el('progress-panel');
     progPanel.className = 'progress-panel';
-    el('progress-title').textContent = 'Aplicando alterações...';
+    el('progress-title').textContent = isPreOS ? 'Preparando Modo Pré-OS...' : 'Aplicando alterações...';
     el('progress-percent').textContent = '0%';
     el('progress-bar').style.width = '0%';
-    el('progress-message').textContent = 'Enviando plano verificado...';
+    el('progress-message').textContent = isPreOS ? 'Validando requisitos e disco...' : 'Enviando plano verificado...';
     el('progress-stats').textContent = '';
 
     try {
-      const resp = await apiFetch('/api/apply', {
+      const endpoint = isPreOS ? '/api/preos/schedule' : '/api/apply';
+      const payload = isPreOS
+        ? { plan_id: plan.plan_id, plan_hash: plan.plan_hash, confirm_text: confirmText }
+        : { plan_id: plan.plan_id, plan_hash: plan.plan_hash, confirm_text: confirmText, allow_offline: allowOffline };
+      const resp = await apiFetch(endpoint, {
         method: 'POST',
-        body: JSON.stringify({
-          plan_id: plan.plan_id,
-          plan_hash: plan.plan_hash,
-          confirm_text: confirmText,
-          allow_offline: allowOffline,
-        }),
+        body: JSON.stringify(payload),
       });
       streamJobEvents(resp.job_id);
     } catch (err) {
@@ -1335,17 +1517,15 @@
       progPanel.className = 'progress-panel error';
       el('progress-title').textContent = 'Nada foi alterado';
       el('progress-message').textContent = err.message || 'Erro desconhecido';
-      showToast(err.message || 'Falha ao aplicar plano.', 'error');
+      showToast(err.message || 'Falha ao executar solicitação.', 'error');
       if (err.status === 409) {
-        // The plan went stale (disk re-read, program restarted...). Rebuild it
-        // from the current disk so the user can review and apply again.
         try {
           await refreshStatusAndDisks();
         } catch (_) { /* keep the old view */ }
         state.currentPlan = null;
         renderAll(false);
       } else {
-        el('btn-apply').disabled = !(state.currentPlan && state.currentPlan.verified && state.currentPlan.operations.length > 0);
+        if (state.currentPlan) renderPlan(state.currentPlan);
       }
     }
   }
@@ -1391,17 +1571,17 @@
         } else {
           panel.className = 'progress-panel done';
           el('progress-title').textContent = 'Operação concluída';
-          showToast(data.message || 'Alterações aplicadas com sucesso.', 'ok');
+          showToast(data.message || 'Operação concluída com sucesso.', 'ok');
         }
-        // The server re-reads the disk after every run (success or failure),
-        // so the old plan is gone either way: show the disk as it is now.
         try {
           await refreshStatusAndDisks();
           state.currentPlan = null;
           renderAll(true, false);
           renderPlanIdle(data.error
             ? 'A execução parou com erro. O mapa acima mostra o disco como ele está agora; ajuste os controles para gerar um novo plano.'
-            : 'Alterações aplicadas com sucesso. Ajuste os controles acima para planejar uma nova operação.');
+            : (state.modalAction === 'preos'
+              ? 'Modo Pré-OS agendado! Clique em "Reiniciar Agora" no aviso acima quando estiver pronto.'
+              : 'Alterações aplicadas com sucesso. Ajuste os controles acima para planejar uma nova operação.'));
         } catch (refreshErr) {
           showToast(refreshErr.message || 'Falha ao atualizar layout do disco.', 'error');
         }
@@ -1411,7 +1591,7 @@
     es.onerror = () => {
       if (es.readyState === EventSource.CLOSED && state.busy) {
         state.busy = false;
-        el('btn-apply').disabled = !(state.currentPlan && state.currentPlan.verified && state.currentPlan.operations.length > 0);
+        if (state.currentPlan) renderPlan(state.currentPlan);
         el('progress-panel').className = 'progress-panel error';
         el('progress-title').textContent = 'Conexão de progresso encerrada';
       }
@@ -1433,6 +1613,38 @@
       }
     });
 
+    el('btn-preos-reboot').addEventListener('click', async () => {
+      const btn = el('btn-preos-reboot');
+      btn.disabled = true;
+      try {
+        const resp = await apiFetch('/api/preos/reboot', { method: 'POST' });
+        showToast(resp.message || 'Reiniciando para o Modo Pré-OS...', 'ok');
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message || 'Falha ao reiniciar.', 'error');
+      }
+    });
+
+    el('btn-preos-cancel').addEventListener('click', async () => {
+      try {
+        state.preosStatus = await apiFetch('/api/preos/cancel', { method: 'POST' });
+        renderPreOSBanners();
+        if (state.currentPlan) renderPlan(state.currentPlan);
+        showToast('Agendamento Pré-OS cancelado e arquivos temporários removidos.', 'ok');
+      } catch (err) {
+        showToast(err.message || 'Falha ao cancelar agendamento.', 'error');
+      }
+    });
+
+    el('btn-preos-dismiss').addEventListener('click', async () => {
+      try {
+        state.preosStatus = await apiFetch('/api/preos/dismiss-result', { method: 'POST' });
+        renderPreOSBanners();
+      } catch (err) {
+        showToast(err.message || 'Falha ao dispensar aviso.', 'error');
+      }
+    });
+
     el('btn-refresh-disks').addEventListener('click', () => void reloadPhysicalDisks());
     el('btn-replan').addEventListener('click', () => {
       state.currentPlan = null;
@@ -1442,6 +1654,7 @@
     el('tab-transfer').addEventListener('click', () => setActiveTab('transfer'));
     el('tab-resize').addEventListener('click', () => setActiveTab('resize'));
     el('tab-compact').addEventListener('click', () => setActiveTab('compact'));
+    el('tab-move').addEventListener('click', () => setActiveTab('move'));
 
     el('transfer-source').addEventListener('change', () => {
       syncTransferBounds(false);
@@ -1487,6 +1700,24 @@
     });
     el('resize-allow-system').addEventListener('change', () => schedulePlan());
 
+    el('move-partition').addEventListener('change', () => {
+      syncMoveControls(true);
+      schedulePlan();
+    });
+    el('move-slider').addEventListener('input', (ev) => {
+      el('move-start-input').value = ev.target.value;
+      schedulePlan();
+    });
+    el('move-start-input').addEventListener('input', (ev) => {
+      const v = parseInt(ev.target.value, 10);
+      if (Number.isFinite(v) && v >= 1) {
+        const slider = el('move-slider');
+        slider.value = String(Math.min(Number(slider.max), Math.max(Number(slider.min), v)));
+        schedulePlan();
+      }
+    });
+    el('move-auto-shift').addEventListener('change', () => schedulePlan());
+
     el('compact-after').addEventListener('change', () => schedulePlan());
     el('compact-realign').addEventListener('change', () => schedulePlan());
     el('compact-allow-system').addEventListener('change', () => schedulePlan());
@@ -1495,7 +1726,8 @@
     });
 
     el('btn-export-plan').addEventListener('click', exportPlanJSON);
-    el('btn-apply').addEventListener('click', openConfirmModal);
+    el('btn-schedule-preos').addEventListener('click', () => openConfirmModal('preos'));
+    el('btn-apply').addEventListener('click', () => openConfirmModal('apply'));
     el('btn-modal-cancel').addEventListener('click', closeConfirmModal);
     el('btn-modal-confirm').addEventListener('click', () => void submitApply());
     el('confirm-modal').addEventListener('click', (ev) => {

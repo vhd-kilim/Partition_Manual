@@ -36,3 +36,23 @@ func EnumerateDisks() ([]model.Disk, error) {
 func OpenPhysicalDisk(diskNum int, readWrite bool) (engine.BlockDevice, error) {
 	return nil, ErrNotWindows
 }
+
+// FindVolumeRootForExtent locates a mounted volume root path by exact disk extent (unsupported off Windows).
+func FindVolumeRootForExtent(diskNumber int, sectorSize, startLBA, endLBA uint64) (string, error) {
+	return "", ErrNotWindows
+}
+
+// FindDiskByIdentity locates a physical disk matching immutable identity fields (unsupported off Windows).
+func FindDiskByIdentity(expected model.Disk) (int, model.Disk, error) {
+	return -1, model.Disk{}, ErrNotWindows
+}
+
+// DetectFirmwareType returns "unknown" off Windows.
+func DetectFirmwareType() string {
+	return "unknown"
+}
+
+// EnsureVolumeDriveLetter assigns or returns a drive letter for a volume GUID (unsupported off Windows).
+func EnsureVolumeDriveLetter(_ string) (string, func(), error) {
+	return "", func() {}, ErrNotWindows
+}

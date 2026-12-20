@@ -8,24 +8,32 @@ Este documento descreve a organização modular, os algoritmos centrais, o forma
 flowchart TD
     CLI["cmd/partition-manual<br/>(CLI, GUI launcher, app.manifest)"]
     SRV["internal/server<br/>(HTTP loopback, token, Origin, UI embutida, SSE)"]
+    PREOS["internal/preos<br/>(WinRE RAM-disk, BCD one-shot, runner offline)"]
     PLAN["internal/planner<br/>(Diagnóstico, DP O(n²), Agendador, Verificador SHA-256)"]
-    ENG["internal/engine<br/>(Executor, Copier overlap-safe, Journal, imagens de teste, FileDevice)"]
+    ENG["internal/engine<br/>(Executor, Copier overlap-safe, Journal, FileDevice)"]
     TBL["internal/table<br/>(GPT dual-CRC32, MBR/EBR, ProbeFilesystem)"]
-    WIN["internal/win32<br/>(IOCTL/FSCTL, UAC, stubs não-Windows)"]
+    WIN["internal/win32<br/>(IOCTL/FSCTL, UAC, extent lookup, stubs não-Windows)"]
     MOD["internal/model<br/>(Tipos de domínio, alinhamento, gaps)"]
 
     CLI --> SRV
+    CLI --> PREOS
     CLI --> PLAN
     CLI --> ENG
     CLI --> TBL
     CLI --> WIN
     CLI --> MOD
 
+    SRV --> PREOS
     SRV --> PLAN
     SRV --> ENG
     SRV --> TBL
     SRV --> WIN
     SRV --> MOD
+
+    PREOS --> PLAN
+    PREOS --> ENG
+    PREOS --> WIN
+    PREOS --> MOD
 
     ENG --> PLAN
     ENG --> TBL
@@ -42,12 +50,13 @@ flowchart TD
 | Pacote | Responsabilidade |
 | :--- | :--- |
 | `internal/model` | Estruturas imutáveis/serializáveis (`Disk`, `Partition`, `Gap`, `Operation`, `Plan`, `SpacingDiagnosis`, `ProgressEvent`), cálculo de alinhamento (`AlignSectors`, `ComputeAlignment`) e recomputação de lacunas (`RecomputeGaps`). |
-| `internal/table` | Leitura e escrita binária de **GPT** (com GUIDs mixed-endian e CRC32 duplo) e **MBR/EBR** (com guarda contra ciclos), além de `ProbeFilesystem` (LUKS, BitLocker, NTFS, ReFS, exFAT, FAT32, XFS, ext2/3/4, Linux Swap, Btrfs) com janelas alinhadas a 4 KiB. |
+| `internal/table` | Leitura e escrita binária de **GPT** (com GUIDs mixed-endian, ordem atômica backup→primário e CRC32 duplo) e **MBR/EBR** (com guarda contra ciclos), além de `ProbeFilesystem` (LUKS, BitLocker, NTFS, ReFS, exFAT, FAT32, XFS, ext2/3/4, Linux Swap, Btrfs) com janelas alinhadas a 4 KiB. |
 | `internal/planner` | Diagnóstico de fragmentação/bloqueio (`DiagnoseDisk`), planejamento mínimo em TBW (`PlanTransfer`, `PlanResize`, `PlanCompact`, `PlanMove`) e verificador formal independente (`VerifyPlan`). |
-| `internal/engine` | Interface `BlockDevice`/`VolumeController`, `FileDevice` estritamente alinhado a setor, cópia segura contra sobreposição (`OverlapSafeCopy`), atualização do `HiddenSectors` no BPB NTFS (`UpdateNTFSHiddenSectors`), journal atômico (`SaveJournalAtomic`, `CaptureTableBackup`, `RestoreTableBackup`), imagens de teste de 64 MiB (usadas só em testes/CI) e executor (`ExecutePlan`, `ResumeFromJournal`). |
-| `internal/win32` | Implementação nativa Windows (`//go:build windows`) para enumeração e I/O físico (`\\.\PhysicalDriveN`), detecção de SSD/TRIM/alinhamento, lock/dismount, NTFS shrink/extend, elevação UAC (`ShellExecuteW "runas"`); ext2/3/4 é aumentado só na tabela (o usuário roda `resize2fs` no Linux) e a redução é recusada. Off-Windows usa `provider_stub.go`. |
-| `internal/server` | Servidor HTTP local em `127.0.0.1` com UI web embutida (`//go:embed ui/*`), SSE para progresso em tempo real, endpoint de auditoria (`/api/audit`) e proteção por loopback/Origin/token. |
-| `cmd/partition-manual` | Ponto de entrada CLI (`gui`, `inspect`, `plan`, `verify`, `apply`, `recover`, `version`, `help`), launcher de navegador (`Edge --app` / `Chrome --app` / `rundll32` no Windows; `xdg-open` / `open` off-Windows) e `app.manifest`. |
+| `internal/engine` | Interface `BlockDevice`/`VolumeController`, `FileDevice` estritamente alinhado a setor, cópia segura contra sobreposição (`OverlapSafeCopy`), atualização do `HiddenSectors` no BPB NTFS (`UpdateNTFSHiddenSectors`), journal atômico (`SaveJournalAtomic`, `CaptureTableBackup`, `RestoreTableBackup`), `PreflightCheck` e executor (`ExecutePlan`, `ResumeFromJournal`). |
+| `internal/preos` | Modo Pré-OS (estilo AOMEI) usando o próprio `Winre.wim` do Windows em RAM-disk: checagem de pré-requisitos (BitLocker, espaço livre, arquitetura 64-bit, UEFI/BIOS), injeção via `DISM` + `winpeshl.ini`, agendamento único `bcdedit /bootsequence`, execução offline com identificação do disco por `DiskGUID`/`MBRSignature`, deleção do WIM temporário antes da movimentação, reparo condicional de boot (`bcdboot`) e retorno de `result.json` ao Windows. |
+| `internal/win32` | Implementação nativa Windows (`//go:build windows`) para enumeração e I/O físico (`\\.\PhysicalDriveN`), detecção de SSD/TRIM/alinhamento/firmware (`GetFirmwareType`), resolução de volumes por extent exato com retry PnP (`FindVolumeRootForExtent`, `FindDiskByIdentity`), lock/dismount, NTFS shrink/extend e elevação UAC (`ShellExecuteW "runas"`). Off-Windows usa `provider_stub.go`. |
+| `internal/server` | Servidor HTTP local em `127.0.0.1` com UI web embutida (`//go:embed ui/*`), armazenamento server-side de planos (`plan_id` + `plan_hash`), endpoints `/api/preos/*`, SSE para progresso em tempo real, endpoint de auditoria (`/api/audit`) e proteção por loopback/Origin/token. |
+| `cmd/partition-manual` | Ponto de entrada CLI (`gui`, `inspect`, `plan`, `verify`, `apply`, `recover`, `preos`, `preos-run`, `version`, `help`), launcher de navegador (`Edge --app` / `Chrome --app` / `rundll32` no Windows; `xdg-open` / `open` off-Windows) e `app.manifest`. |
 
 ## Planejador por Programação Dinâmica ($O(n^2)$)
 

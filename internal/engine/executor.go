@@ -149,6 +149,28 @@ func ExecutePlan(ctx context.Context, dev BlockDevice, plan *model.Plan, opts Ex
 	return runPlan(ctx, dev, ts, j, opts)
 }
 
+// PreflightCheck verifies plan integrity and confirms dev matches plan.BeforeDisk
+// (sector size, disk size, DiskGUID/MBRSignature, and partition layout) without writing any bytes.
+func PreflightCheck(dev BlockDevice, plan *model.Plan) error {
+	if dev == nil {
+		return errors.New("executor: nil block device")
+	}
+	if plan == nil {
+		return errors.New("executor: nil plan")
+	}
+	if err := planner.VerifyPlan(plan); err != nil {
+		return fmt.Errorf("executor: plan verification failed: %w", err)
+	}
+	if plan.BeforeDisk.LogicalSectorSize != 0 && plan.BeforeDisk.LogicalSectorSize != dev.SectorSize() {
+		return fmt.Errorf("executor: sector size mismatch (plan=%d, device=%d)", plan.BeforeDisk.LogicalSectorSize, dev.SectorSize())
+	}
+	ts, err := loadTableState(dev, plan.BeforeDisk.TableType)
+	if err != nil {
+		return err
+	}
+	return verifyDeviceMatchesBeforeDisk(dev, ts, plan.BeforeDisk)
+}
+
 func verifyDeviceIdentity(dev BlockDevice, ts *tableState, expected model.Disk) error {
 	sectorSize := dev.SectorSize()
 	if sectorSize == 0 {

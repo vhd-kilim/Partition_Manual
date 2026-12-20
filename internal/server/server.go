@@ -24,6 +24,7 @@ import (
 	"github.com/vhd-kilim/Partition_Manual/internal/engine"
 	"github.com/vhd-kilim/Partition_Manual/internal/model"
 	"github.com/vhd-kilim/Partition_Manual/internal/planner"
+	"github.com/vhd-kilim/Partition_Manual/internal/preos"
 	"github.com/vhd-kilim/Partition_Manual/internal/table"
 	"github.com/vhd-kilim/Partition_Manual/internal/win32"
 )
@@ -389,6 +390,11 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/plan/move", s.requireToken(false, s.handlePlanMove))
 	mux.HandleFunc("POST /api/plan/verify", s.requireToken(false, s.handlePlanVerify))
 	mux.HandleFunc("POST /api/apply", s.requireToken(false, s.handleApply))
+	mux.HandleFunc("GET /api/preos/status", s.requireToken(false, s.handlePreOSStatus))
+	mux.HandleFunc("POST /api/preos/schedule", s.requireToken(false, s.handlePreOSSchedule))
+	mux.HandleFunc("POST /api/preos/cancel", s.requireToken(false, s.handlePreOSCancel))
+	mux.HandleFunc("POST /api/preos/reboot", s.requireToken(false, s.handlePreOSReboot))
+	mux.HandleFunc("POST /api/preos/dismiss-result", s.requireToken(false, s.handlePreOSDismissResult))
 	mux.HandleFunc("GET /api/jobs/{id}/events", s.requireToken(true, s.handleJobEvents))
 	mux.HandleFunc("GET /api/audit", s.requireToken(false, s.handleAudit))
 
@@ -1153,11 +1159,164 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 			"align_target_bytes":    alignTargetBytes,
 			"misaligned_partitions": misaligned,
 		},
-		"active_plan":   activePlan,
-		"summary_notes": summaryNotes,
+		"active_plan":     activePlan,
+		"preos_readiness": preos.CheckReadiness(s.disksSnapshot()),
+		"summary_notes":   summaryNotes,
 	}
 
 	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) disksSnapshot() []model.Disk {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]model.Disk, len(s.disks))
+	for i := range s.disks {
+		out[i] = s.disks[i].Clone()
+	}
+	return out
+}
+
+func (s *Server) handlePreOSStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, preos.CheckReadiness(s.disksSnapshot()))
+}
+
+func (s *Server) handlePreOSSchedule(w http.ResponseWriter, r *http.Request) {
+	var req applyRequest
+	if err := decodeJSON(w, r, maxSmallBodyBytes, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Requisição Pré-OS inválida: %v", err))
+		return
+	}
+
+	planID := strings.TrimSpace(req.PlanID)
+	var plan model.Plan
+	s.mu.RLock()
+	stored, ok := s.plans[planID]
+	if ok {
+		plan = *clonePlan(stored)
+	}
+	s.mu.RUnlock()
+	if !ok {
+		writeJSONError(w, http.StatusConflict, "Este plano não está mais disponível (o disco foi atualizado ou o programa foi reiniciado). Gere o plano novamente.")
+		return
+	}
+	if err := planner.VerifyPlan(&plan); err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Plano rejeitado pela verificação formal: %v", err))
+		return
+	}
+	if req.PlanHash == "" || subtle.ConstantTimeCompare([]byte(plan.PlanHash), []byte(req.PlanHash)) != 1 {
+		writeJSONError(w, http.StatusConflict, "O plano mudou desde que foi exibido. Revise o plano atualizado e tente novamente.")
+		return
+	}
+
+	s.mu.Lock()
+	if s.activeJobID != "" {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "Já existe uma operação em execução. Aguarde a conclusão.")
+		return
+	}
+	mode := s.mode
+	if mode != "physical" {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "O agendamento no Modo Pré-OS (WinRE/BCD) só pode ser feito para discos físicos no Windows elevado como Administrador.")
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(req.ConfirmText), confirmPhrase) {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Para agendar no Modo Pré-OS, digite exatamente %s.", confirmPhrase))
+		return
+	}
+	disksCopy := make([]model.Disk, len(s.disks))
+	for i := range s.disks {
+		disksCopy[i] = s.disks[i].Clone()
+	}
+
+	jobID := generateJobID()
+	jobCtx, jobCancel := context.WithCancel(context.Background())
+	job := newJobState(jobID, jobCancel)
+	s.jobs[jobID] = job
+	s.activeJobID = jobID
+	planCopy := clonePlan(&plan)
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer jobCancel()
+		defer func() {
+			s.mu.Lock()
+			if s.activeJobID == jobID {
+				s.activeJobID = ""
+			}
+			s.mu.Unlock()
+		}()
+
+		job.publish(model.ProgressEvent{
+			JobID:   jobID,
+			Phase:   "preos_starting",
+			Percent: 5,
+			Message: "Iniciando preparação do Modo Pré-OS (WinRE em RAM)...",
+		})
+
+		pending, err := preos.Schedule(jobCtx, planCopy, disksCopy, preos.ScheduleOptions{
+			JobID: jobID,
+			OnProgress: func(ev model.ProgressEvent) {
+				ev.JobID = jobID
+				job.publish(ev)
+			},
+		})
+		if err != nil {
+			job.publish(model.ProgressEvent{
+				JobID:   jobID,
+				Phase:   "error",
+				Percent: 0,
+				Message: fmt.Sprintf("Falha ao agendar Modo Pré-OS: %v", err),
+				Error:   err.Error(),
+				Done:    true,
+			})
+			return
+		}
+		job.publish(model.ProgressEvent{
+			JobID:   jobID,
+			Phase:   "done",
+			Percent: 100,
+			Message: fmt.Sprintf("Modo Pré-OS agendado para o plano %s. Reinicie o computador para executar.", pending.PlanID),
+			Done:    true,
+		})
+	}()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"job_id": jobID,
+	})
+}
+
+func (s *Server) handlePreOSCancel(w http.ResponseWriter, r *http.Request) {
+	if err := preos.Cancel(); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, preos.CheckReadiness(s.disksSnapshot()))
+}
+
+func (s *Server) handlePreOSReboot(w http.ResponseWriter, r *http.Request) {
+	readiness := preos.CheckReadiness(s.disksSnapshot())
+	if readiness.Pending == nil {
+		writeJSONError(w, http.StatusConflict, "Não há nenhuma operação Pré-OS agendada para reinicialização.")
+		return
+	}
+	if err := preos.RebootNow(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": "Reiniciando o computador em 3 segundos para entrar no Modo Pré-OS...",
+	})
+}
+
+func (s *Server) handlePreOSDismissResult(w http.ResponseWriter, r *http.Request) {
+	_ = preos.DismissResult()
+	writeJSON(w, http.StatusOK, preos.CheckReadiness(s.disksSnapshot()))
 }
 
 // --- Helpers ---

@@ -61,6 +61,35 @@
 
       <div id="physical-error" class="alert alert-danger hidden" role="alert"></div>
 
+      <div id="preos-pending-banner" class="alert alert-amber preos-banner hidden" role="status">
+        <div class="preos-banner-head">
+          <div>
+            <div class="alert-title">Modo Pré-OS agendado para a próxima reinicialização</div>
+            <p id="preos-pending-text" class="alert-body"></p>
+          </div>
+          <div class="preos-banner-actions">
+            <button id="btn-preos-reboot" type="button" class="btn btn-primary btn-sm">Reiniciar Agora</button>
+            <button id="btn-preos-cancel" type="button" class="btn btn-outline btn-sm">Cancelar Agendamento</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="preos-result-banner" class="alert preos-banner hidden" role="status">
+        <div class="preos-banner-head">
+          <div>
+            <div id="preos-result-title" class="alert-title"></div>
+            <p id="preos-result-text" class="alert-body"></p>
+          </div>
+          <div class="preos-banner-actions">
+            <button id="btn-preos-dismiss" type="button" class="btn btn-outline btn-sm">Dispensar</button>
+          </div>
+        </div>
+        <details id="preos-result-log-wrap" class="preos-log-details hidden">
+          <summary>Ver log da execução Pré-OS</summary>
+          <pre id="preos-result-log" class="json-pre mono"></pre>
+        </details>
+      </div>
+
       <div id="image-path-bar" class="image-path-bar hidden">
         <span class="image-path-label">Imagem ativa:</span>
         <code id="image-path-value" class="mono"></code>
@@ -100,6 +129,9 @@
             </button>
             <button id="tab-compact" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-compact">
               Compactar &amp; Alinhar SSD
+            </button>
+            <button id="tab-move" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-move">
+              Mover Partição
             </button>
           </div>
         </div>
@@ -207,6 +239,38 @@
             </label>
           </div>
         </div>
+
+        <div id="panel-move" class="tab-panel" role="tabpanel" aria-labelledby="tab-move">
+          <div class="form-grid resize-grid">
+            <div class="field-group">
+              <label for="move-partition" class="field-label">Partição a mover</label>
+              <select id="move-partition" class="select-control full"></select>
+              <span id="move-partition-hint" class="field-hint"></span>
+            </div>
+
+            <div class="field-group">
+              <div class="slider-header">
+                <label for="move-slider" class="field-label">Nova posição inicial no disco</label>
+                <div class="number-unit-wrap">
+                  <input id="move-start-input" type="number" class="number-control mono" min="1" step="1" value="1">
+                  <span id="move-unit-label" class="unit-tag">GiB</span>
+                </div>
+              </div>
+              <input id="move-slider" type="range" class="range-control" min="1" max="500" step="1" value="1">
+              <div class="slider-bounds">
+                <span id="move-min-label" class="mono">Início</span>
+                <span id="move-max-label" class="mono">Fim</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="options-row">
+            <label class="checkbox-label" for="move-auto-shift">
+              <input id="move-auto-shift" type="checkbox" checked>
+              <span>Deslocar partições vizinhas automaticamente se necessário</span>
+            </label>
+          </div>
+        </div>
       </section>
 
       <section id="plan-panel" aria-labelledby="plan-title" class="card section-block">
@@ -229,10 +293,12 @@
         </div>
 
         <div id="offline-banner" class="alert alert-amber hidden" role="status">
-          <div class="alert-title">Execução offline Pré-OS (WinPE) necessária</div>
+          <div class="alert-title">Execução no Modo Pré-OS (ao reiniciar) necessária</div>
           <p class="alert-body">
-            Este plano precisa mover o início da partição do Windows que está rodando agora, e isso não é possível com o Windows ligado. Tente outra combinação (por exemplo, marcar "Aproveitar espaço não alocado existente primeiro" ou escolher outra partição de origem) ou rode o programa a partir de um pendrive WinPE.
+            Este plano move o início da partição do Windows que está rodando agora. Use <strong>Agendar no Modo Pré-OS (Reiniciar)</strong> abaixo: o programa prepara uma imagem temporária do WinRE em RAM (estilo AOMEI), reinicia uma única vez, executa toda a movimentação com o Windows desligado e volta automaticamente ao Windows.
           </p>
+          <p id="preos-readiness-summary" class="alert-body mono preos-readiness-line"></p>
+          <ul id="preos-blocking-list" class="alert-list hidden"></ul>
         </div>
 
         <div class="compare-maps">
@@ -309,6 +375,9 @@
           </button>
           <button id="btn-export-plan" type="button" class="btn btn-secondary" disabled>
             Exportar Plano JSON
+          </button>
+          <button id="btn-schedule-preos" type="button" class="btn btn-secondary hidden" disabled>
+            Agendar no Modo Pré-OS (Reiniciar)
           </button>
           <button id="btn-apply" type="button" class="btn btn-primary" disabled>
             Aplicar Alterações

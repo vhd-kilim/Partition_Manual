@@ -1430,3 +1430,47 @@ html, body {
   display: flex;
   justify-content: center;
 }
+
+.preos-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.preos-banner-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.preos-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.preos-readiness-line {
+  margin-top: 6px;
+  font-size: 12px;
+  opacity: 0.92;
+}
+
+.preos-log-details {
+  margin-top: 4px;
+}
+
+.preos-log-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.alert-success {
+  background: #ECFDF5;
+  border-color: #A7F3D0;
+  color: #065F46;
+}
+

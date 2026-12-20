@@ -506,3 +506,105 @@ func TestApplyRealImageAndSSEStream(t *testing.T) {
 		t.Errorf("expected 1 MiB alignment after apply, got winre=%s ubuntu=%s", newWinRE.Alignment, newUbuntu.Alignment)
 	}
 }
+
+func TestPreOSAPIEndpointsAndMovePlan(t *testing.T) {
+	imgPath := filepath.Join(t.TempDir(), "win-right.img")
+	disk, err := engine.CreateTestDiskImage(imgPath, "win-right-of-linux")
+	if err != nil {
+		t.Fatalf("CreateTestDiskImage: %v", err)
+	}
+
+	_, baseURL, token := startTestServer(t, Options{ImagePath: imgPath, Version: "test"})
+
+	// 1. /api/preos/status requires auth token.
+	resp := doAPI(t, http.MethodGet, baseURL+"/api/preos/status", "", nil, nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /api/preos/status got %d, want 401", resp.StatusCode)
+	}
+
+	// 2. /api/preos/status returns valid JSON payload with auth.
+	resp = doAPI(t, http.MethodGet, baseURL+"/api/preos/status", token, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated /api/preos/status got %d, want 200", resp.StatusCode)
+	}
+	var st map[string]any
+	decodeBody(t, resp, &st)
+	if _, ok := st["supported"]; !ok {
+		t.Fatalf("expected 'supported' field in /api/preos/status, got %v", st)
+	}
+
+	// 3. /api/plan/move generates a verified plan moving active Windows right into free space.
+	winPart := partByName(t, *disk, "Windows 11 Pro")
+	var disksResp struct {
+		Disks []model.Disk `json:"disks"`
+	}
+	resp = doAPI(t, http.MethodGet, baseURL+"/api/disks", token, nil, nil)
+	decodeBody(t, resp, &disksResp)
+	srvWin := partByName(t, disksResp.Disks[0], "Windows 11 Pro")
+
+	targetStartLBA := srvWin.StartLBA + 2048 // +1 MiB right
+	var movePlan model.Plan
+	resp = doAPI(t, http.MethodPost, baseURL+"/api/plan/move", token, map[string]any{
+		"disk_id":                    disksResp.Disks[0].ID,
+		"partition_id":               srvWin.ID,
+		"target_start_lba":           targetStartLBA,
+		"allow_auto_shift_neighbors": true,
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		t.Fatalf("/api/plan/move got %d: %s", resp.StatusCode, string(raw))
+	}
+	decodeBody(t, resp, &movePlan)
+	if !movePlan.Verified || movePlan.PlanHash == "" {
+		t.Fatalf("expected verified move plan with hash, got verified=%v hash=%q", movePlan.Verified, movePlan.PlanHash)
+	}
+	if winPart.ID == "" {
+		t.Fatal("expected winPart")
+	}
+
+	// 4. /api/preos/schedule rejects unknown plan_id (409).
+	resp = doAPI(t, http.MethodPost, baseURL+"/api/preos/schedule", token, map[string]any{
+		"plan_id":      "plan-inexistente",
+		"plan_hash":    movePlan.PlanHash,
+		"confirm_text": "CONFIRMAR",
+	}, nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale plan_id /api/preos/schedule got %d, want 409", resp.StatusCode)
+	}
+
+	// 5. /api/preos/schedule rejects tampered plan_hash (409).
+	resp = doAPI(t, http.MethodPost, baseURL+"/api/preos/schedule", token, map[string]any{
+		"plan_id":      movePlan.PlanID,
+		"plan_hash":    "0000000000000000000000000000000000000000000000000000000000000000",
+		"confirm_text": "CONFIRMAR",
+	}, nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("tampered hash /api/preos/schedule got %d, want 409", resp.StatusCode)
+	}
+
+	// 6. /api/preos/schedule refuses non-physical mode (409).
+	resp = doAPI(t, http.MethodPost, baseURL+"/api/preos/schedule", token, map[string]any{
+		"plan_id":      movePlan.PlanID,
+		"plan_hash":    movePlan.PlanHash,
+		"confirm_text": "CONFIRMAR",
+	}, nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("image mode /api/preos/schedule got %d, want 409", resp.StatusCode)
+	}
+
+	// 7. /api/audit includes preos_readiness field.
+	resp = doAPI(t, http.MethodGet, baseURL+"/api/audit", token, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/api/audit got %d", resp.StatusCode)
+	}
+	var audit map[string]any
+	decodeBody(t, resp, &audit)
+	if _, ok := audit["preos_readiness"]; !ok {
+		t.Fatalf("expected preos_readiness in /api/audit")
+	}
+}

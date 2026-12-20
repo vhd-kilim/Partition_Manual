@@ -18,12 +18,13 @@ import (
 	"github.com/vhd-kilim/Partition_Manual/internal/engine"
 	"github.com/vhd-kilim/Partition_Manual/internal/model"
 	"github.com/vhd-kilim/Partition_Manual/internal/planner"
+	"github.com/vhd-kilim/Partition_Manual/internal/preos"
 	"github.com/vhd-kilim/Partition_Manual/internal/server"
 	"github.com/vhd-kilim/Partition_Manual/internal/table"
 	"github.com/vhd-kilim/Partition_Manual/internal/win32"
 )
 
-const appVersion = "1.1.1"
+const appVersion = "1.2.0"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -50,6 +51,10 @@ func run(args []string) error {
 		return cmdApply(args[1:])
 	case "recover":
 		return cmdRecover(args[1:])
+	case "preos":
+		return cmdPreOS(args[1:])
+	case "preos-run":
+		return cmdPreOSRun(args[1:])
 	case "version", "--version", "-v":
 		fmt.Printf("partition-manual v%s\n", appVersion)
 		return nil
@@ -101,6 +106,19 @@ Subcomandos:
   recover --journal ARQ.journal.json [--image ARQ.img | --disk N] [--restore-backup] [--allow-offline]
       Restaura o backup original da tabela GPT/MBR (--restore-backup) ou retoma a execução
       a partir do último checkpoint do journal.
+
+  preos status [--json]
+      Verifica requisitos do Modo Pré-OS (WinRE, boot.sdi, DISM, BCD, espaço livre e BitLocker).
+
+  preos schedule --plan plan.json --confirm-hash HASH [--reboot]
+      Prepara uma imagem temporária WinRE em RAM (estilo AOMEI) e agenda boot único
+      via bcdedit /bootsequence para mover/reorganizar o Windows com o sistema desligado.
+
+  preos cancel
+      Cancela um agendamento Pré-OS pendente e remove os arquivos/entradas BCD temporários.
+
+  preos-run --plan plan.json [--meta preos-meta.json] [--image ARQ.img] [--no-countdown] [--no-reboot]
+      Executa um plano dentro do ambiente Pré-OS (WinPE em RAM) ou contra uma imagem .img (E2E).
 
   version
       Exibe a versão do programa.
@@ -753,6 +771,148 @@ func printDiskSummary(disk model.Disk, diag model.SpacingDiagnosis) {
 	for _, reason := range diag.BlockingReasons {
 		fmt.Printf("  - %s\n", reason)
 	}
+}
+
+func cmdPreOS(args []string) error {
+	if len(args) == 0 {
+		return errors.New("informe um subcomando: status | schedule | cancel | run")
+	}
+	switch args[0] {
+	case "status":
+		fs := flag.NewFlagSet("preos status", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "Saída em JSON")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		var disks []model.Disk
+		if win32.WindowsSupported() && win32.IsAdmin() {
+			if d, err := win32.EnumerateDisks(); err == nil {
+				disks = d
+			}
+		}
+		st := preos.CheckReadiness(disks)
+		if *asJSON {
+			return writeJSONStdout(st)
+		}
+		fmt.Printf("Suportado: %v | Pronto: %v | Firmware: %s | Arch compatível: %v\n",
+			st.Supported, st.Ready, st.FirmwareType, st.ArchCompatible)
+		if st.WinREPath != "" {
+			fmt.Printf("WinRE: %s\n", st.WinREPath)
+		}
+		if st.BootSDIPath != "" {
+			fmt.Printf("boot.sdi: %s\n", st.BootSDIPath)
+		}
+		if st.StagingDrive != "" {
+			fmt.Printf("Espaço livre (%s): %s\n", st.StagingDrive, formatBytesHuman(st.StagingFreeBytes))
+		}
+		fmt.Printf("BitLocker ativo: %v\n", st.BitLockerActive)
+		for _, b := range st.BlockingIssues {
+			fmt.Printf("  [BLOQUEIO] %s\n", b)
+		}
+		for _, w := range st.Warnings {
+			fmt.Printf("  [AVISO] %s\n", w)
+		}
+		if st.Pending != nil {
+			fmt.Printf("Agendado: %s (%s) — SHA-256: %s\n", st.Pending.PlanID, st.Pending.GoalSummary, st.Pending.PlanHash)
+		}
+		if st.LastResult != nil {
+			fmt.Printf("Última execução: sucesso=%v (%s)\n", st.LastResult.Success, st.LastResult.GoalSummary)
+		}
+		return nil
+
+	case "schedule":
+		fs := flag.NewFlagSet("preos schedule", flag.ContinueOnError)
+		planPath := fs.String("plan", "", "Caminho do arquivo plan.json")
+		confirmHash := fs.String("confirm-hash", "", "Hash SHA-256 exato do plano verificado")
+		reboot := fs.Bool("reboot", false, "Reiniciar automaticamente após agendar")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*planPath) == "" {
+			return errors.New("informe --plan <arquivo.json>")
+		}
+		if strings.TrimSpace(*confirmHash) == "" {
+			return errors.New("informe --confirm-hash <plan_hash>")
+		}
+		plan, err := loadPlanFile(*planPath)
+		if err != nil {
+			return err
+		}
+		origHash := strings.TrimSpace(plan.PlanHash)
+		if err := planner.VerifyPlan(&plan); err != nil {
+			return fmt.Errorf("verificação formal falhou: %w", err)
+		}
+		if origHash != "" && !strings.EqualFold(origHash, plan.PlanHash) {
+			return fmt.Errorf("hash SHA-256 do plano divergente (arquivo=%s, recalculado=%s)", origHash, plan.PlanHash)
+		}
+		if !strings.EqualFold(plan.PlanHash, strings.TrimSpace(*confirmHash)) {
+			return fmt.Errorf("hash de confirmação divergente (esperado %s)", plan.PlanHash)
+		}
+		disks, err := win32.EnumerateDisks()
+		if err != nil {
+			return err
+		}
+		pending, err := preos.Schedule(context.Background(), &plan, disks, preos.ScheduleOptions{
+			JobID: plan.PlanID,
+			OnProgress: func(ev model.ProgressEvent) {
+				fmt.Fprintf(os.Stderr, "[%5.1f%%] %s\n", ev.Percent, ev.Message)
+			},
+		})
+		if err != nil {
+			return err
+		}
+		if err := writeJSONStdout(pending); err != nil {
+			return err
+		}
+		if *reboot {
+			return preos.RebootNow()
+		}
+		return nil
+
+	case "cancel":
+		if err := preos.Cancel(); err != nil {
+			return err
+		}
+		fmt.Println("Agendamento Pré-OS cancelado com sucesso.")
+		return nil
+
+	case "run":
+		return cmdPreOSRun(args[1:])
+
+	default:
+		return fmt.Errorf("subcomando preos desconhecido %q (use: status | schedule | cancel | run)", args[0])
+	}
+}
+
+func cmdPreOSRun(args []string) error {
+	fs := flag.NewFlagSet("preos-run", flag.ContinueOnError)
+	planPath := fs.String("plan", "", "Caminho do arquivo plan.json")
+	metaPath := fs.String("meta", "", "Caminho do arquivo preos-meta.json (opcional)")
+	imagePath := fs.String("image", "", "(desenvolvimento/E2E) executar contra arquivo de imagem .img/.raw")
+	noCountdown := fs.Bool("no-countdown", false, "Não aguardar contagem regressiva de 5s antes de executar")
+	noReboot := fs.Bool("no-reboot", false, "Não reiniciar ao terminar")
+	countdown := fs.Int("countdown", 5, "Segundos da contagem regressiva antes de iniciar")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	res, err := preos.Run(ctx, preos.RunOptions{
+		PlanPath:     *planPath,
+		MetaPath:     *metaPath,
+		ImagePath:    *imagePath,
+		NoCountdown:  *noCountdown,
+		NoReboot:     *noReboot,
+		CountdownSec: *countdown,
+		Stdout:       os.Stdout,
+		Stdin:        os.Stdin,
+	}, nil)
+	if err != nil {
+		return err
+	}
+	return writeJSONStdout(res)
 }
 
 func formatBytesHuman(b uint64) string {

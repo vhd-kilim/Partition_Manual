@@ -90,6 +90,15 @@ Use `--restore-backup` se você deseja reverter a tabela GPT/MBR para o estado e
 partition-manual recover --journal caminho.journal.json --image disco.img --restore-backup
 ```
 
+## Garantias de Segurança do Modo Pré-OS (WinRE RAM-Disk)
+
+- **Boot único (`bcdedit /bootsequence`):** A entrada padrão do Windows **nunca** é modificada. Se o computador perder energia ou reiniciar abruptamente, ele volta diretamente para o Windows normal (sem loop de boot).
+- **Bloqueio por BitLocker:** O agendamento é bloqueado se o volume de staging (`C:`) ou qualquer partição afetada pelo plano estiver com proteção BitLocker ativa. Suspenda a proteção antes de agendar (`Suspend-BitLocker -MountPoint C: -RebootCount 1`).
+- **Identificação por identidade imutável:** No WinPE os números de disco e letras de unidade mudam; o executor localiza o disco apenas por `TableType` + `SizeBytes` + `LogicalSectorSize` + `DiskGUID`/`MBRSignature`, e resolve volumes por extent LBA exato (com retry PnP).
+- **Liberação de espaço antes da execução:** Assim que o WinPE sobe em RAM (`X:\`), o `PartitionManualPreOS.wim` temporário (~500 MB) é removido antes do shrink/move de `C:`.
+- **Compatibilidade de arquitetura:** A versão 32-bit em Windows 64-bit é bloqueada no agendamento Pré-OS para evitar incompatibilidade com o WinRE 64-bit.
+- **Reparo condicional de boot:** Em UEFI/GPT, o `PARTUUID` é preservado (e se a partição EFI se mover, roda `bcdboot /f UEFI /p` preservando a ordem Linux/GRUB). Em BIOS/MBR, se o Windows mudar de posição inicial, roda `bcdboot /f BIOS`.
+
 ### Boas práticas antes de aplicar em disco físico
 
 1. Conecte notebooks na tomada (evite operar apenas na bateria).

@@ -664,30 +664,23 @@ func resolvePartitionVolumeAndDisk(diskNumber int, sectorSize uint64, part model
 	if sectorSize == 0 {
 		sectorSize = 512
 	}
-	if part.VolumeGUID != "" {
-		volDevPath = normalizeVolumeDevicePath(part.VolumeGUID)
-	} else if part.DriveLetter != "" {
-		letter := strings.TrimRight(strings.TrimSpace(part.DriveLetter), `\`)
-		if len(letter) == 1 {
-			letter += ":"
+	if diskNumber >= 0 {
+		// Always resolve by exact (diskNumber, StartLBA, EndLBA) FIRST with bounded retries
+		// so WinPE drive-letter shifts and post-move PnP re-enumeration never open the wrong volume.
+		if volRoot, extErr := FindVolumeRootForExtent(diskNumber, sectorSize, part.StartLBA, part.EndLBA); extErr == nil && volRoot != "" {
+			volDevPath = normalizeVolumeDevicePath(volRoot)
+		} else if part.VolumeGUID != "" {
+			volDevPath = normalizeVolumeDevicePath(part.VolumeGUID)
 		}
-		volDevPath = `\\.\` + strings.ToUpper(letter)
-	} else if diskNumber >= 0 {
-		if vols, enumErr := enumerateMountedVolumes(); enumErr == nil {
-			pStart := part.StartLBA * sectorSize
-			pLen := part.LengthSectors()
-			pEnd := pStart
-			if pLen > 0 {
-				pBytes := pLen * sectorSize
-				if math.MaxUint64-pStart < pBytes-1 {
-					pEnd = math.MaxUint64
-				} else {
-					pEnd = pStart + pBytes - 1
-				}
+	} else {
+		if part.VolumeGUID != "" {
+			volDevPath = normalizeVolumeDevicePath(part.VolumeGUID)
+		} else if part.DriveLetter != "" {
+			letter := strings.TrimRight(strings.TrimSpace(part.DriveLetter), `\`)
+			if len(letter) == 1 {
+				letter += ":"
 			}
-			if v := findMatchingVolume(diskNumber, pStart, pEnd, vols); v != nil {
-				volDevPath = v.volumeDevicePath
-			}
+			volDevPath = `\\.\` + strings.ToUpper(letter)
 		}
 	}
 
@@ -698,9 +691,132 @@ func resolvePartitionVolumeAndDisk(diskNumber int, sectorSize uint64, part model
 	}
 
 	if volDevPath == "" {
-		return "", resolvedDisk, fmt.Errorf("volume Windows não encontrado para partição %s", part.DisplayName())
+		return "", resolvedDisk, fmt.Errorf("volume Windows não encontrado para partição %s (disco %d, LBA %d..%d)", part.DisplayName(), diskNumber, part.StartLBA, part.EndLBA)
 	}
 	return volDevPath, resolvedDisk, nil
+}
+
+// FindVolumeRootForExtent returns the mounted volume GUID root path (with trailing backslash,
+// e.g. \\?\Volume{...}\) matching the given physical disk and LBA range, retrying briefly to let
+// Windows PnP / volmgr finish re-enumerating volumes after partition table updates.
+func FindVolumeRootForExtent(diskNumber int, sectorSize, startLBA, endLBA uint64) (string, error) {
+	if diskNumber < 0 {
+		return "", fmt.Errorf("número de disco inválido: %d", diskNumber)
+	}
+	if endLBA < startLBA {
+		return "", fmt.Errorf("intervalo LBA inválido: [%d..%d]", startLBA, endLBA)
+	}
+	if sectorSize == 0 {
+		sectorSize = 512
+	}
+	pStart := startLBA * sectorSize
+	pLen := endLBA - startLBA + 1
+	pBytes := pLen * sectorSize
+	pEnd := pStart + pBytes - 1
+	if math.MaxUint64-pStart < pBytes-1 {
+		pEnd = math.MaxUint64
+	}
+
+	const maxAttempts = 12
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if vols, err := enumerateMountedVolumes(); err == nil {
+			if v := findMatchingVolume(diskNumber, pStart, pEnd, vols); v != nil && v.volumeGUIDPath != "" {
+				return v.volumeGUIDPath, nil
+			}
+		}
+		if attempt < maxAttempts-1 {
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+	return "", fmt.Errorf("nenhum volume montado encontrado no disco %d em LBA %d..%d", diskNumber, startLBA, endLBA)
+}
+
+// FindDiskByIdentity locates a physical disk matching immutable identity fields
+// (TableType, SizeBytes, LogicalSectorSize, and DiskGUID or MBRSignature), ignoring DiskNumber.
+func FindDiskByIdentity(expected model.Disk) (int, model.Disk, error) {
+	const maxAttempts = 10
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		disks, err := EnumerateDisks()
+		if err != nil {
+			lastErr = err
+		} else {
+			for _, d := range disks {
+				if expected.TableType != "" && expected.TableType != model.TableUnknown && d.TableType != expected.TableType {
+					continue
+				}
+				if expected.SizeBytes > 0 && d.SizeBytes != expected.SizeBytes {
+					continue
+				}
+				if expected.LogicalSectorSize > 0 && d.LogicalSectorSize != expected.LogicalSectorSize {
+					continue
+				}
+				switch expected.TableType {
+				case model.TableGPT:
+					if expected.DiskGUID != "" && !strings.EqualFold(d.DiskGUID, expected.DiskGUID) {
+						continue
+					}
+				case model.TableMBR:
+					if expected.MBRSignature != 0 && d.MBRSignature != expected.MBRSignature {
+						continue
+					}
+				}
+				return d.DiskNumber, d, nil
+			}
+			lastErr = fmt.Errorf("nenhum disco físico corresponde à identidade esperada (tabela=%s, tamanho=%d, guid=%s, mbr=0x%08X)",
+				expected.TableType, expected.SizeBytes, expected.DiskGUID, expected.MBRSignature)
+		}
+		if attempt < maxAttempts-1 {
+			time.Sleep(1 * time.Second)
+		}
+	}
+	return -1, model.Disk{}, lastErr
+}
+
+// EnsureVolumeDriveLetter returns an existing drive letter (e.g. "E:") for volGUIDRoot
+// (formatted with trailing backslash, e.g. \\?\Volume{...}\), or temporarily mounts it on
+// an unused drive letter (W..M) and returns a cleanup function that removes the temporary mount point.
+func EnsureVolumeDriveLetter(volGUIDRoot string) (string, func(), error) {
+	noop := func() {}
+	root := strings.TrimSpace(volGUIDRoot)
+	if root == "" {
+		return "", noop, errors.New("VolumeGUID vazio")
+	}
+	if !strings.HasSuffix(root, `\`) {
+		root += `\`
+	}
+	if existing := getVolumeDriveLetter(root); existing != "" {
+		return strings.ToUpper(strings.TrimRight(existing, `\`)), noop, nil
+	}
+
+	mask, _, _ := procGetLogicalDrives.Call()
+	used := uint32(mask)
+	for ch := byte('W'); ch >= 'M'; ch-- {
+		bit := uint32(1) << uint(ch-'A')
+		if used&bit != 0 {
+			continue
+		}
+		mountPoint := fmt.Sprintf(`%c:\`, ch)
+		mpPtr, err := syscall.UTF16PtrFromString(mountPoint)
+		if err != nil {
+			continue
+		}
+		volPtr, err := syscall.UTF16PtrFromString(root)
+		if err != nil {
+			return "", noop, err
+		}
+		r1, _, _ := procSetVolumeMountPointW.Call(uintptr(unsafe.Pointer(mpPtr)), uintptr(unsafe.Pointer(volPtr)))
+		if r1 != 0 {
+			letter := fmt.Sprintf("%c:", ch)
+			cleanup := func() {
+				if delPtr, dErr := syscall.UTF16PtrFromString(mountPoint); dErr == nil {
+					_, _, _ = procDeleteVolumeMountPointW.Call(uintptr(unsafe.Pointer(delPtr)))
+				}
+			}
+			return letter, cleanup, nil
+		}
+	}
+	return "", noop, fmt.Errorf("não foi possível atribuir letra temporária ao volume %s", root)
 }
 
 // ShrinkFilesystem shrinks NTFS volumes via 2-phase FSCTL_SHRINK_VOLUME (ext2/3/4 is refused).

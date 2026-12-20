@@ -258,10 +258,31 @@ var (
 	procGetVolumeInformationW        = modKernel32.NewProc("GetVolumeInformationW")
 	procGetDiskFreeSpaceExW          = modKernel32.NewProc("GetDiskFreeSpaceExW")
 	procGetWindowsDirectoryW         = modKernel32.NewProc("GetWindowsDirectoryW")
+	procGetFirmwareType              = modKernel32.NewProc("GetFirmwareType")
+	procSetVolumeMountPointW         = modKernel32.NewProc("SetVolumeMountPointW")
+	procDeleteVolumeMountPointW      = modKernel32.NewProc("DeleteVolumeMountPointW")
+	procGetLogicalDrives             = modKernel32.NewProc("GetLogicalDrives")
 	procOpenProcessToken             = modAdvapi32.NewProc("OpenProcessToken")
 	procGetTokenInformation          = modAdvapi32.NewProc("GetTokenInformation")
 	procShellExecuteW                = modShell32.NewProc("ShellExecuteW")
 )
+
+// DetectFirmwareType returns "uefi", "bios", or "unknown" using kernel32 GetFirmwareType.
+func DetectFirmwareType() string {
+	var ft uint32
+	r1, _, _ := procGetFirmwareType.Call(uintptr(unsafe.Pointer(&ft)))
+	if r1 == 0 {
+		return "unknown"
+	}
+	switch ft {
+	case 1:
+		return "bios"
+	case 2:
+		return "uefi"
+	default:
+		return "unknown"
+	}
+}
 
 func openWin32Handle(path string, access, shareMode, creation, flags uint32) (syscall.Handle, error) {
 	pathPtr, err := syscall.UTF16PtrFromString(path)

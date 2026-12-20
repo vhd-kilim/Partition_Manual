@@ -202,3 +202,75 @@ func NeedsWindowsBootRepair(plan model.Plan) (needed bool, isMBR bool, efiMoved 
 func rangesOverlap(aStart, aEnd, bStart, bEnd uint64) bool {
 	return aStart <= bEnd && bStart <= aEnd
 }
+
+// BitLockerState is the protection status of a Windows volume as reported by the
+// Win32_EncryptableVolume WMI class (or Get-BitLockerVolume as fallback).
+type BitLockerState int
+
+const (
+	// BitLockerUnknown means the status could not be determined (query failed,
+	// volume locked, unexpected output). It must be treated as protected.
+	BitLockerUnknown BitLockerState = iota
+	// BitLockerOff means protection is off: never encrypted, fully decrypted or
+	// suspended (clear key available, so WinRE can unlock it without a recovery key).
+	BitLockerOff
+	// BitLockerOn means protection is active: WinRE booted from a staged RAM disk
+	// would find the volume locked.
+	BitLockerOn
+	// BitLockerNotFound means Windows reports no encryptable volume for that letter.
+	BitLockerNotFound
+)
+
+func (s BitLockerState) String() string {
+	switch s {
+	case BitLockerOff:
+		return "off"
+	case BitLockerOn:
+		return "on"
+	case BitLockerNotFound:
+		return "not_found"
+	default:
+		return "unknown"
+	}
+}
+
+var reBitLockerStatus = regexp.MustCompile(`PMSTATUS=([A-Za-z0-9]+)`)
+
+// ParseBitLockerStatus parses the "PMSTATUS=<value>" marker printed by the PowerShell
+// probe. Numeric values follow Win32_EncryptableVolume.ProtectionStatus (0 off, 1 on,
+// 2 unknown); textual values follow Get-BitLockerVolume (Off, On, Unknown). Anything
+// else, including an empty or garbled output, is BitLockerUnknown.
+func ParseBitLockerStatus(output string) BitLockerState {
+	m := reBitLockerStatus.FindStringSubmatch(output)
+	if m == nil {
+		return BitLockerUnknown
+	}
+	switch strings.ToUpper(m[1]) {
+	case "0", "OFF":
+		return BitLockerOff
+	case "1", "ON":
+		return BitLockerOn
+	case "NONE":
+		return BitLockerNotFound
+	default:
+		return BitLockerUnknown
+	}
+}
+
+// IsBitLockerPartition reports whether the raw on-disk probe found a BitLocker
+// signature on p. The OS enrichment overwrites Filesystem with "NTFS" for an
+// unlocked BitLocker volume, so IsEncrypted (non-LUKS) is the reliable signal.
+func IsBitLockerPartition(p model.Partition) bool {
+	return p.IsEncrypted && p.Filesystem != model.FSLUKS
+}
+
+// BitLockerBlocksPreOS decides, failing closed, whether a volume prevents a Pre-OS
+// run. A volume the disk scan found encrypted is accepted only when Windows
+// positively reports protection off (suspended or decrypted); a volume not seen
+// as encrypted blocks only when Windows says protection is on.
+func BitLockerBlocksPreOS(encryptedOnDisk bool, st BitLockerState) bool {
+	if encryptedOnDisk {
+		return st != BitLockerOff
+	}
+	return st == BitLockerOn
+}

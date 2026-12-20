@@ -1190,7 +1190,7 @@
 
     if (p && p.pending) {
       el('preos-pending-text').textContent =
-        `${p.pending.goal_summary || p.pending.plan_id} (SHA-256: ${(p.pending.plan_hash || '').slice(0, 12)}…). O Windows entrará uma única vez no Modo Pré-OS e voltará automaticamente ao terminar.`;
+        `${p.pending.goal_summary || p.pending.plan_id} (SHA-256: ${(p.pending.plan_hash || '').slice(0, 12)}…). O Windows entrará uma única vez no Modo Pré-OS e voltará automaticamente ao terminar. Use "Reiniciar agora" ou Iniciar → Reiniciar (não "Desligar"), mantenha o notebook na tomada e não desligue o computador durante a operação.`;
       pendingBanner.classList.remove('hidden');
     } else {
       pendingBanner.classList.add('hidden');
@@ -1436,7 +1436,11 @@
 
     const warn = el('confirm-mode-warning');
     if (isPreOS) {
-      warn.textContent = 'O programa copiará o Winre.wim para uma imagem temporária em RAM, incluirá o executável + plano verificado (SHA-256) e agendará UMA única inicialização (bcdedit /bootsequence). Nenhuma partição será alterada agora — só após você reiniciar.';
+      warn.textContent = 'O programa copiará o Winre.wim para uma imagem temporária em RAM, incluirá o executável + plano verificado (SHA-256) e agendará UMA única inicialização (bcdedit /bootsequence). Nenhuma partição será alterada agora — só após você reiniciar. '
+        + 'ANTES DE CONFIRMAR: (1) faça backup dos seus arquivos importantes — se faltar energia enquanto o Windows estiver sendo movido, ele pode não ligar mais; '
+        + '(2) deixe o notebook ligado na tomada; '
+        + '(3) depois de agendar, use o botão "Reiniciar agora" ou Iniciar → Reiniciar — NÃO use "Desligar" (com a Inicialização Rápida do Windows o disco pode ser alterado com o Windows meio hibernado e corromper arquivos); '
+        + '(4) não desligue nem force o desligamento do computador enquanto a operação roda no Modo Pré-OS — ele reinicia sozinho no Windows ao terminar.';
     } else if (state.mode === 'image') {
       warn.textContent = 'As operações serão gravadas no arquivo de imagem aberto, com journal transacional e releitura da tabela de partições.';
     } else {

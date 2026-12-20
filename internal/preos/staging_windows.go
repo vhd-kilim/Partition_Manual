@@ -166,22 +166,64 @@ func detectFirmware() string {
 	return DetectFirmwareFromBCDEnum(out)
 }
 
-func checkBitLockerProtection(drive string) bool {
-	if drive == "" {
-		return false
-	}
+// normalizeDriveLetter returns "X:" for inputs like "x", "X:", `X:\`, or "" if invalid.
+func normalizeDriveLetter(drive string) string {
 	d := strings.TrimRight(strings.TrimSpace(drive), `\`)
-	// Strict static argument matching X: before passing to PowerShell (no user input).
+	if len(d) == 1 {
+		d += ":"
+	}
 	if len(d) != 2 || d[1] != ':' || !((d[0] >= 'A' && d[0] <= 'Z') || (d[0] >= 'a' && d[0] <= 'z')) {
-		return false
+		return ""
+	}
+	return strings.ToUpper(d)
+}
+
+// queryBitLockerState asks Windows for the protection status of a volume. It never
+// fails open: any error or unexpected output is BitLockerUnknown, which callers treat
+// as protected. Win32_EncryptableVolume (numeric, language-independent) is tried
+// first because it also covers "device encryption" on Windows Home; the BitLocker
+// PowerShell module is the fallback.
+func queryBitLockerState(drive string) BitLockerState {
+	d := normalizeDriveLetter(drive)
+	if d == "" {
+		return BitLockerUnknown
 	}
 	ps := systemToolPath(filepath.Join("WindowsPowerShell", "v1.0", "powershell.exe"))
-	script := fmt.Sprintf(`$v = Get-BitLockerVolume -MountPoint '%s' -ErrorAction SilentlyContinue; if ($v -and $v.ProtectionStatus -eq 'On') { 'ON' } else { 'OFF' }`, strings.ToUpper(d))
-	out, err := runTool(context.Background(), 15*time.Second, ps, "-NoProfile", "-NonInteractive", "-Command", script)
+	// d is strictly "X:" (validated above); no user input reaches the script.
+	script := fmt.Sprintf(`$ErrorActionPreference='Stop'; `+
+		`try { $v = Get-CimInstance -Namespace 'root\cimv2\Security\MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -Filter 'DriveLetter=''%[1]s'''; `+
+		`if ($v) { 'PMSTATUS=' + [int]$v.ProtectionStatus } else { 'PMSTATUS=NONE' } } `+
+		`catch { try { $b = Get-BitLockerVolume -MountPoint '%[1]s'; 'PMSTATUS=' + $b.ProtectionStatus } catch { 'PMSTATUS=ERR' } }`, d)
+	out, err := runTool(context.Background(), 20*time.Second, ps, "-NoProfile", "-NonInteractive", "-Command", script)
 	if err != nil {
-		return false
+		return BitLockerUnknown
 	}
-	return strings.Contains(strings.ToUpper(out), "ON")
+	return ParseBitLockerStatus(out)
+}
+
+// bitLockerIssue returns a blocking message when a volume would be locked inside
+// WinRE (or its status cannot be confirmed), or "" when it is safe.
+func bitLockerIssue(label, drive string, encryptedOnDisk bool) string {
+	d := normalizeDriveLetter(drive)
+	st := BitLockerUnknown
+	if d != "" {
+		st = queryBitLockerState(d)
+	}
+	if !BitLockerBlocksPreOS(encryptedOnDisk, st) {
+		return ""
+	}
+	var how string
+	if d == "" {
+		how = "A partição não tem letra de unidade, então o programa não consegue confirmar se a proteção está suspensa. Atribua uma letra e suspenda o BitLocker, ou desative a criptografia dessa partição."
+	} else {
+		how = "Suspenda a proteção antes de agendar: abra o PowerShell como Administrador e rode 'Suspend-BitLocker -MountPoint " + d + " -RebootCount 0' " +
+			"(ou 'manage-bde -protectors -disable " + d + " -RebootCount 0'). Quando a operação terminar e o Windows voltar, reative com 'Resume-BitLocker -MountPoint " + d + "'. " +
+			"Tenha a chave de recuperação do BitLocker anotada antes de continuar (aka.ms/myrecoverykey)."
+	}
+	if st == BitLockerOn {
+		return fmt.Sprintf("BitLocker / Criptografia de dispositivo está ATIVA em %s: no Modo Pré-OS ela ficaria trancada e o Windows pediria a chave de recuperação. %s", label, how)
+	}
+	return fmt.Sprintf("%s está criptografada (BitLocker / Criptografia de dispositivo) e não foi possível confirmar que a proteção está suspensa (status: %s). Por segurança o Modo Pré-OS fica bloqueado. %s", label, st, how)
 }
 
 func loadPending() *PendingSchedule {
@@ -267,27 +309,21 @@ func CheckReadiness(disks []model.Disk) Readiness {
 		r.Warnings = append(r.Warnings, fmt.Sprintf("Não foi possível consultar espaço livre em %s: %v", r.StagingDrive, err))
 	}
 
-	// Check BitLocker protection on system drive and encrypted partitions reported on disks.
-	seen := make(map[string]bool)
-	if checkBitLockerProtection(r.StagingDrive) {
+	// BitLocker: the staging drive must be readable by bootmgr/WinRE without the TPM
+	// (the RAM-disk boot path changes the measured boot chain). Fail closed.
+	_, stagingPart := locateStagingPartition(disks)
+	if msg := bitLockerIssue(r.StagingDrive, r.StagingDrive, IsBitLockerPartition(stagingPart)); msg != "" {
 		r.BitLockerActive = true
-		seen[strings.ToUpper(r.StagingDrive)] = true
 		r.BitLockerVolumes = append(r.BitLockerVolumes, r.StagingDrive)
-		r.BlockingIssues = append(r.BlockingIssues, fmt.Sprintf("BitLocker / Criptografia de dispositivo está ativa em %s. Suspenda a proteção antes de agendar o Modo Pré-OS (ex.: 'Suspend-BitLocker -MountPoint %s -RebootCount 1').", r.StagingDrive, r.StagingDrive))
+		r.BlockingIssues = append(r.BlockingIssues, msg)
 	}
+	// Other encrypted partitions only block if the plan touches them (checked in Schedule).
 	for _, d := range disks {
 		for _, p := range d.Partitions {
-			if !p.IsEncrypted {
+			if !IsBitLockerPartition(p) || (stagingPart.ID != "" && p.ID == stagingPart.ID) {
 				continue
 			}
-			label := p.DisplayName()
-			if p.DriveLetter != "" && seen[strings.ToUpper(p.DriveLetter)] {
-				continue
-			}
-			if p.Filesystem == model.FSBitLocker && p.DriveLetter != "" && checkBitLockerProtection(p.DriveLetter) {
-				r.BitLockerActive = true
-				r.BitLockerVolumes = append(r.BitLockerVolumes, label)
-			}
+			r.Warnings = append(r.Warnings, fmt.Sprintf("%s está criptografada (BitLocker). Se o plano alterar essa partição, suspenda a proteção dela antes de agendar.", p.DisplayName()))
 		}
 	}
 
@@ -366,10 +402,11 @@ func Schedule(ctx context.Context, plan *model.Plan, disks []model.Disk, opts Sc
 		}
 	}
 	for _, p := range plan.BeforeDisk.Partitions {
-		if touched[p.ID] && p.IsEncrypted && p.Filesystem == model.FSBitLocker {
-			if p.DriveLetter == "" || checkBitLockerProtection(p.DriveLetter) {
-				return nil, fmt.Errorf("a partição %s está protegida por BitLocker; suspenda o BitLocker antes de agendar no Modo Pré-OS", p.DisplayName())
-			}
+		if !touched[p.ID] || !IsBitLockerPartition(p) {
+			continue
+		}
+		if msg := bitLockerIssue(p.DisplayName(), p.DriveLetter, true); msg != "" {
+			return nil, errors.New(msg)
 		}
 	}
 

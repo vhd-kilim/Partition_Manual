@@ -344,3 +344,59 @@ func TestPreOSRunE2EWinRightOfLinux(t *testing.T) {
 		t.Fatal("expected preos.Run to reject mismatched meta plan_hash")
 	}
 }
+
+func TestParseBitLockerStatus(t *testing.T) {
+	cases := map[string]BitLockerState{
+		"PMSTATUS=0\r\n":           BitLockerOff,
+		"PMSTATUS=1":               BitLockerOn,
+		"PMSTATUS=2":               BitLockerUnknown,
+		"PMSTATUS=Off":             BitLockerOff,
+		"PMSTATUS=On":              BitLockerOn,
+		"PMSTATUS=Unknown":         BitLockerUnknown,
+		"PMSTATUS=NONE":            BitLockerNotFound,
+		"PMSTATUS=ERR":             BitLockerUnknown,
+		"":                         BitLockerUnknown,
+		"Acesso negado.":           BitLockerUnknown,
+		"WARNING: x\nPMSTATUS=0\n": BitLockerOff,
+	}
+	for in, want := range cases {
+		if got := ParseBitLockerStatus(in); got != want {
+			t.Errorf("ParseBitLockerStatus(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+func TestIsBitLockerPartitionIgnoresEnrichedFilesystem(t *testing.T) {
+	// An unlocked BitLocker C: is reported as NTFS by Windows but the raw probe keeps IsEncrypted.
+	if !IsBitLockerPartition(model.Partition{IsEncrypted: true, Filesystem: model.FSNTFS}) {
+		t.Fatal("unlocked BitLocker volume (Filesystem=ntfs, IsEncrypted) must count as BitLocker")
+	}
+	if !IsBitLockerPartition(model.Partition{IsEncrypted: true, Filesystem: model.FSBitLocker}) {
+		t.Fatal("locked BitLocker volume must count as BitLocker")
+	}
+	if IsBitLockerPartition(model.Partition{IsEncrypted: true, Filesystem: model.FSLUKS}) {
+		t.Fatal("LUKS is not BitLocker")
+	}
+	if IsBitLockerPartition(model.Partition{Filesystem: model.FSNTFS}) {
+		t.Fatal("plain NTFS is not BitLocker")
+	}
+}
+
+func TestBitLockerBlocksPreOSFailsClosed(t *testing.T) {
+	for _, st := range []BitLockerState{BitLockerOn, BitLockerUnknown, BitLockerNotFound} {
+		if !BitLockerBlocksPreOS(true, st) {
+			t.Errorf("encrypted volume with status %s must block", st)
+		}
+	}
+	if BitLockerBlocksPreOS(true, BitLockerOff) {
+		t.Error("encrypted volume with protection suspended/off must not block")
+	}
+	if !BitLockerBlocksPreOS(false, BitLockerOn) {
+		t.Error("Windows reporting protection on must block even if the scan missed it")
+	}
+	for _, st := range []BitLockerState{BitLockerOff, BitLockerUnknown, BitLockerNotFound} {
+		if BitLockerBlocksPreOS(false, st) {
+			t.Errorf("unencrypted volume with status %s must not block", st)
+		}
+	}
+}

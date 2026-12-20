@@ -208,4 +208,4 @@ Todo plano aprovado (`plan.Verified == true`) deve satisfazer todas as 8 verific
 - **Crash & Resume por journal:** Confirmar que `TestCrashAndResumeFromJournal` em `internal/engine/executor_test.go` injeta `ErrInjectedCrash`, retoma do journal e valida integridade SHA-256 bit a bit de todas as partições.
 - **Adulteração de plano:** Confirmar que `TestVerifyPlan_DetectsTampering` e `verify --plan` detectam qualquer alteração em `plan.json`.
 - **Plano aplicado = plano revisado:** Confirmar que `TestApplyRealImageAndSSEStream` em `internal/server/server_test.go` aplica por `plan_id` + `plan_hash` e preserva os atributos GPT de 64 bits da WinRE (`0x8000000000000001`), que o JavaScript arredondaria.
-- **Sem simulação nem WSL:** não existe `internal/win32/wsl_windows.go`, e as rotas `/api/scenarios/load` e `/api/image/open` respondem 404 (coberto por `TestNoSimulationModeOffWindows`).
+- **Sem simulação nem WSL:** não existe `internal/win32/wsl_windows.go`, e as rotas `/api/scenarios/load` e `/api/image/open` respondem 404 (coberto por `TestNoSimulationMode`).

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -195,7 +196,10 @@ func TestAuthAndSecurityHeaders(t *testing.T) {
 	}
 }
 
-func TestNoSimulationModeOffWindows(t *testing.T) {
+// Without --image the server only ever shows the computer's real disks: off
+// Windows there are none ("unsupported"); on Windows it is "physical" (admin)
+// or "needs_admin". It never falls back to fake demo disks.
+func TestNoSimulationMode(t *testing.T) {
 	_, baseURL, token := startTestServer(t, Options{})
 
 	var status map[string]any
@@ -204,15 +208,33 @@ func TestNoSimulationModeOffWindows(t *testing.T) {
 		t.Fatalf("/api/status got %d", resp.StatusCode)
 	}
 	decodeBody(t, resp, &status)
-	if status["mode"] != "unsupported" {
-		t.Fatalf("mode = %v, want unsupported (no fake demo disks)", status["mode"])
-	}
 	if _, ok := status["active_scenario"]; ok {
 		t.Errorf("status must not expose simulation scenarios: %v", status)
 	}
-	if mode, disks := getDisks(t, baseURL, token); mode != "unsupported" || len(disks) != 0 {
+
+	mode, disks := getDisks(t, baseURL, token)
+	if mode != status["mode"] {
+		t.Errorf("/api/disks mode %q differs from /api/status mode %v", mode, status["mode"])
+	}
+	if runtime.GOOS == "windows" {
+		switch mode {
+		case "physical":
+			for _, d := range disks {
+				if d.IsSimulated {
+					t.Errorf("disk %s is simulated; physical mode must list real disks only", d.ID)
+				}
+			}
+		case "needs_admin":
+			if len(disks) != 0 {
+				t.Errorf("needs_admin must list no disks, got %d", len(disks))
+			}
+		default:
+			t.Fatalf("mode = %q on Windows, want physical or needs_admin", mode)
+		}
+	} else if mode != "unsupported" || len(disks) != 0 {
 		t.Fatalf("expected no disks off Windows, got mode=%q disks=%d", mode, len(disks))
 	}
+
 	for _, ep := range []string{"/api/scenarios/load", "/api/image/open"} {
 		resp = doAPI(t, http.MethodPost, baseURL+ep, token, map[string]any{"scenario": "dualboot-win11-ubuntu"}, nil)
 		if resp.StatusCode != http.StatusNotFound {

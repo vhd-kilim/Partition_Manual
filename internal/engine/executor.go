@@ -450,7 +450,14 @@ func runPlan(ctx context.Context, dev BlockDevice, ts *tableState, j *Journal, o
 			if j.StepPhase == PhasePending {
 				emitProgress(i, op, PhasePending, 0, priorCopied, fmt.Sprintf("Shrinking filesystem on %s", op.PartitionLabel), false, "")
 				if vc != nil {
-					if err := vc.ShrinkFilesystem(currentParts[idx], newSizeBytes); err != nil {
+					onRelocate := func(done, total uint64) {
+						if total == 0 {
+							return
+						}
+						emitProgress(i, op, PhasePending, float64(done)/float64(total)*100, priorCopied,
+							fmt.Sprintf("Mudando arquivos de lugar em %s: %d de %d MiB", op.PartitionLabel, done>>20, total>>20), false, "")
+					}
+					if err := vc.ShrinkFilesystem(ctx, currentParts[idx], newSizeBytes, onRelocate); err != nil {
 						return failAndSave(i, op, fmt.Errorf("executor: shrink filesystem %q: %w", op.PartitionID, err))
 					}
 				}

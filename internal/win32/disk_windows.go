@@ -4,6 +4,7 @@ package win32
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -289,8 +290,8 @@ func (d *PhysicalDiskDevice) LockAndDismountVolumes(startLBA, endLBA uint64) (fu
 }
 
 // ShrinkFilesystem shrinks the specified partition's filesystem on this disk.
-func (d *PhysicalDiskDevice) ShrinkFilesystem(part model.Partition, newSizeBytes uint64) error {
-	return shrinkFilesystem(d.diskNumber, d.sectorSize, part, newSizeBytes)
+func (d *PhysicalDiskDevice) ShrinkFilesystem(ctx context.Context, part model.Partition, newSizeBytes uint64, progress func(done, total uint64)) error {
+	return shrinkFilesystem(ctx, d.diskNumber, d.sectorSize, part, newSizeBytes, progress)
 }
 
 // ExtendFilesystem extends the specified partition's filesystem on this disk.

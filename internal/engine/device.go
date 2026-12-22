@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 
 	"github.com/vhd-kilim/Partition_Manual/internal/model"
@@ -31,7 +32,8 @@ type BlockDevice interface {
 // manage mounted volumes, filesystem resizing, partition table reloads, and TRIM.
 type VolumeController interface {
 	LockAndDismountVolumes(startLBA, endLBA uint64) (func() error, error)
-	ShrinkFilesystem(part model.Partition, newSizeBytes uint64) error
+	// ShrinkFilesystem may first relocate files, reporting the bytes relocated so far.
+	ShrinkFilesystem(ctx context.Context, part model.Partition, newSizeBytes uint64, progress func(done, total uint64)) error
 	ExtendFilesystem(part model.Partition, newSizeBytes uint64) error
 	RefreshOSPartitionTable() error
 	TrimRange(startByte, lengthBytes uint64) error

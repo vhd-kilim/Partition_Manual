@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync"
@@ -158,7 +159,7 @@ func (d *FileDevice) LockAndDismountVolumes(startLBA, endLBA uint64) (func() err
 
 // ShrinkFilesystem is a safe no-op for raw binary image simulation so partition
 // payloads remain intact for SHA-256 verification.
-func (d *FileDevice) ShrinkFilesystem(part model.Partition, newSizeBytes uint64) error {
+func (d *FileDevice) ShrinkFilesystem(_ context.Context, part model.Partition, newSizeBytes uint64, _ func(done, total uint64)) error {
 	return nil
 }
 

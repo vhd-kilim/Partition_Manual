@@ -3,11 +3,11 @@
 package win32
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
-	"math/bits"
 	"strings"
 	"sync"
 	"syscall"
@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/vhd-kilim/Partition_Manual/internal/model"
+	"github.com/vhd-kilim/Partition_Manual/internal/ntfsmove"
 	"github.com/vhd-kilim/Partition_Manual/internal/table"
 )
 
@@ -360,7 +361,7 @@ func enrichPartitionsWithVolumes(diskNumber int, sectorSize uint64, parts []mode
 			activeIDs[p.ID] = true
 		}
 		if p.Filesystem == model.FSNTFS && matched.volumeDevicePath != "" {
-			if minSize, err := QueryNTFSMinSizeBytes(matched.volumeDevicePath); err == nil && minSize > 0 {
+			if minSize, err := QueryNTFSMinSizeBytes(matched.volumeDevicePath, matched.isActiveOS); err == nil && minSize > 0 {
 				p.MinSizeBytes = minSize
 			} else if p.MinSizeBytes == 0 && p.UsedKnown {
 				p.MinSizeBytes = p.UsedBytes
@@ -554,10 +555,9 @@ func queryNtfsVolumeDataHandle(handle syscall.Handle) (NtfsVolumeDataBuffer, err
 	return parseNtfsVolumeData(buf[:returned])
 }
 
-// QueryNTFSMinSizeBytes computes the lowest NTFS shrink floor in bytes by inspecting
-// FSCTL_GET_NTFS_VOLUME_DATA and scanning FSCTL_GET_VOLUME_BITMAP in chunks for the
-// highest allocated cluster.
-func QueryNTFSMinSizeBytes(volumePath string) (uint64, error) {
+// QueryNTFSMinSizeBytes returns the smallest size the NTFS volume can be cut to once its files
+// are relocated: what is in use plus some slack, never below metadata that cannot be moved.
+func QueryNTFSMinSizeBytes(volumePath string, runningWindows bool) (uint64, error) {
 	devPath := normalizeVolumeDevicePath(volumePath)
 	handle, err := openWin32Handle(devPath, genericRead, fileShareRead|fileShareWrite, openExisting, 0)
 	if err != nil {
@@ -565,108 +565,17 @@ func QueryNTFSMinSizeBytes(volumePath string) (uint64, error) {
 	}
 	defer func() { _ = syscall.CloseHandle(handle) }()
 
-	data, err := queryNtfsVolumeDataHandle(handle)
+	vol, err := newNtfsVolume(handle, devPath)
 	if err != nil {
 		return 0, err
 	}
-	if data.BytesPerCluster == 0 || data.TotalClusters <= 0 {
-		return 0, fmt.Errorf("metadados NTFS inválidos em %s (bytesPerCluster=%d, totalClusters=%d)", devPath, data.BytesPerCluster, data.TotalClusters)
+	fixedEnd, err := ntfsmove.FixedEnd(vol)
+	if err != nil {
+		return 0, err
 	}
-
-	clusterSize := uint64(data.BytesPerCluster)
-	totalBytes := uint64(data.TotalClusters) * clusterSize
-	var usedFallback uint64
-	hasFallback := data.FreeClusters >= 0 && data.FreeClusters <= data.TotalClusters
-	if hasFallback {
-		usedFallback = uint64(data.TotalClusters-data.FreeClusters) * clusterSize
-	}
-
-	const chunkBytes = 1024 * 1024 // 1 MiB bitmap => 8,388,608 clusters per ioctl
-	outBuf := make([]byte, 16+chunkBytes)
-	var inBuf [8]byte
-
-	var startingLCN int64
-	var highestAllocated int64 = -1
-
-	for chunk := 0; startingLCN < data.TotalClusters; chunk++ {
-		binary.LittleEndian.PutUint64(inBuf[:], uint64(startingLCN))
-		returned, callErr := deviceIoControl(handle, FSCTL_GET_VOLUME_BITMAP, inBuf[:], outBuf)
-		if callErr != nil && callErr != winErrMoreData {
-			if chunk == 0 && hasFallback {
-				return usedFallback, nil
-			}
-			return 0, fmt.Errorf("FSCTL_GET_VOLUME_BITMAP falhou no LCN %d: %w", startingLCN, callErr)
-		}
-		if returned < 16 {
-			if chunk == 0 && hasFallback {
-				return usedFallback, nil
-			}
-			return 0, fmt.Errorf("resposta curta em FSCTL_GET_VOLUME_BITMAP (%d bytes)", returned)
-		}
-
-		actualStart := int64(binary.LittleEndian.Uint64(outBuf[0:8]))
-		bitmapSize := int64(binary.LittleEndian.Uint64(outBuf[8:16]))
-		bitmap := outBuf[16:returned]
-
-		if highest := findHighestAllocatedCluster(actualStart, bitmapSize, data.TotalClusters, bitmap); highest > highestAllocated {
-			highestAllocated = highest
-		}
-
-		if callErr == nil || len(bitmap) == 0 {
-			break
-		}
-		nextLCN := actualStart + int64(len(bitmap))*8
-		if nextLCN <= startingLCN {
-			break
-		}
-		startingLCN = nextLCN
-	}
-
-	if highestAllocated < 0 {
-		if hasFallback {
-			return usedFallback, nil
-		}
-		return 0, nil
-	}
-
-	minBytes := (uint64(highestAllocated) + 1) * clusterSize
-	if minBytes > totalBytes {
-		return totalBytes, nil
-	}
-	return minBytes, nil
-}
-
-func findHighestAllocatedCluster(actualStart, bitmapSize, totalClusters int64, bitmap []byte) int64 {
-	if len(bitmap) == 0 || bitmapSize <= 0 {
-		return -1
-	}
-	for i := len(bitmap) - 1; i >= 0; i-- {
-		b := bitmap[i]
-		if b == 0 {
-			continue
-		}
-		bitPos := bits.Len8(b) - 1
-		offset := int64(i)*8 + int64(bitPos)
-		if offset >= bitmapSize {
-			// Mask off trailing padding bits past BitmapSize in the final byte.
-			validBits := bitmapSize - int64(i)*8
-			if validBits <= 0 {
-				continue
-			}
-			mask := byte((1 << uint(validBits)) - 1)
-			masked := b & mask
-			if masked == 0 {
-				continue
-			}
-			bitPos = bits.Len8(masked) - 1
-			offset = int64(i)*8 + int64(bitPos)
-		}
-		lcn := actualStart + offset
-		if lcn < totalClusters {
-			return lcn
-		}
-	}
-	return -1
+	cluster := uint64(vol.data.BytesPerCluster)
+	used := uint64(vol.data.TotalClusters-vol.data.FreeClusters) * cluster
+	return ntfsMinSize(uint64(vol.data.TotalClusters)*cluster, used, uint64(fixedEnd+2)*cluster, runningWindows), nil
 }
 
 func encodeShrinkInfo(reqType int32, flags uint64, newSectors int64) [24]byte {
@@ -830,12 +739,8 @@ func EnsureVolumeDriveLetter(volGUIDRoot string) (string, func(), error) {
 	return "", noop, fmt.Errorf("não foi possível atribuir letra temporária ao volume %s", root)
 }
 
-// ShrinkFilesystem shrinks NTFS volumes via 2-phase FSCTL_SHRINK_VOLUME (ext2/3/4 is refused).
-func ShrinkFilesystem(part model.Partition, newSizeBytes uint64) error {
-	return shrinkFilesystem(-1, 512, part, newSizeBytes)
-}
-
-func shrinkFilesystem(diskNumber int, sectorSize uint64, part model.Partition, newSizeBytes uint64) error {
+// shrinkFilesystem shrinks NTFS volumes, relocating the files in the way (ext2/3/4 is refused).
+func shrinkFilesystem(ctx context.Context, diskNumber int, sectorSize uint64, part model.Partition, newSizeBytes uint64, progress func(done, total uint64)) error {
 	switch part.Filesystem {
 	case model.FSNTFS:
 		volPath, _, err := resolvePartitionVolumeAndDisk(diskNumber, sectorSize, part)
@@ -861,25 +766,7 @@ func shrinkFilesystem(diskNumber int, sectorSize uint64, part model.Partition, n
 			return fmt.Errorf("novo tamanho NTFS inválido (%d bytes)", newSizeBytes)
 		}
 
-		// Phase 1: reserve everything past the target (fails if clusters are in use there; files are not relocated).
-		prepareIn := encodeShrinkInfo(ShrinkPrepare, 0, int64(newSectors))
-		if _, err := deviceIoControl(handle, FSCTL_SHRINK_VOLUME, prepareIn[:], nil); err != nil {
-			return fmt.Errorf("FSCTL_SHRINK_VOLUME (Prepare) falhou em %s: %w", volPath, err)
-		}
-
-		// Phase 2: commit shrink (NewNumberOfSectors must be 0); abort on failure.
-		commitIn := encodeShrinkInfo(ShrinkCommit, 0, 0)
-		if _, err := deviceIoControl(handle, FSCTL_SHRINK_VOLUME, commitIn[:], nil); err != nil {
-			abortIn := encodeShrinkInfo(ShrinkAbort, 0, 0)
-			if _, abortErr := deviceIoControl(handle, FSCTL_SHRINK_VOLUME, abortIn[:], nil); abortErr != nil {
-				return errors.Join(
-					fmt.Errorf("FSCTL_SHRINK_VOLUME (Commit) falhou em %s: %w", volPath, err),
-					fmt.Errorf("FSCTL_SHRINK_VOLUME (Abort) também falhou em %s: %w", volPath, abortErr),
-				)
-			}
-			return fmt.Errorf("FSCTL_SHRINK_VOLUME (Commit) falhou em %s (redução abortada): %w", volPath, err)
-		}
-		return nil
+		return shrinkNTFS(ctx, handle, volPath, newSizeBytes, newSectors, progress)
 
 	case model.FSExt2, model.FSExt3, model.FSExt4:
 		// O Windows não consegue reduzir ext2/3/4 com segurança (o antigo

@@ -410,6 +410,33 @@ func TestRealShrinkRunningWindows(t *testing.T) {
 	t.Fatal("running Windows not found")
 }
 
+// Windows races with us for the letter of a volume that moved, so one success proves little.
+func TestRealMoveKeepsLetter(t *testing.T) {
+	for _, style := range []string{"gpt", "mbr"} {
+		t.Run(style, func(t *testing.T) {
+			n := newVirtualDisk(t, style, 400, 200)
+			write(t, `T:\file.txt`, []byte("content"))
+			for i := range 10 {
+				d := findDisk(t, n)
+				p := ntfsPartition(t, d)
+				delta := (100 << 20) / d.LogicalSectorSize
+				start := p.StartLBA + delta
+				if i%2 == 1 {
+					start = p.StartLBA - delta
+				}
+				if err := movePartition(t, n, d, p, start); err != nil {
+					t.Fatalf("move %d: %v", i, err)
+				}
+				time.Sleep(time.Second)
+				b, err := os.ReadFile(`T:\file.txt`)
+				if q := ntfsPartition(t, findDisk(t, n)); q.DriveLetter != "T:" || q.StartLBA != start || string(b) != "content" {
+					t.Fatalf("move %d: letter %q, start %d (want %d), content %q %v", i, q.DriveLetter, q.StartLBA, start, b, err)
+				}
+			}
+		})
+	}
+}
+
 // describeEnd logs which metadata can be moved, to keep FixedEnd honest.
 func describeEnd(t *testing.T) {
 	t.Helper()

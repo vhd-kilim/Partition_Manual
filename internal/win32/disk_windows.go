@@ -40,6 +40,7 @@ type PhysicalDiskDevice struct {
 	trimSupported bool
 	readOnly      bool
 	closed        bool
+	letters       map[uint64]string // see rememberLetters
 }
 
 // OpenPhysicalDiskDevice opens \\.\PhysicalDriveN for raw sector-aligned I/O.
@@ -273,6 +274,7 @@ func (d *PhysicalDiskDevice) TrimRange(startByte, lengthBytes uint64) error {
 
 // LockAndDismountVolumes locks and dismounts all mounted volumes overlapping [startLBA, endLBA] on this disk.
 func (d *PhysicalDiskDevice) LockAndDismountVolumes(startLBA, endLBA uint64) (func() error, error) {
+	d.rememberLetters()
 	return lockAndDismountDiskVolumes(d.diskNumber, d.sectorSize, startLBA, endLBA)
 }
 

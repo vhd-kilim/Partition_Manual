@@ -53,7 +53,7 @@ func (d *PhysicalDiskDevice) RefreshOSPartitionTable() error {
 			return nil
 		}
 	}
-	letters := volumeLetters(d.diskNumber, changes)
+	letters := d.takeLetters(changes)
 	if _, err := deviceIoControl(d.handle, IOCTL_DISK_UPDATE_PROPERTIES, nil, nil); err != nil {
 		return fmt.Errorf("IOCTL_DISK_UPDATE_PROPERTIES em PhysicalDrive%d: %w", d.diskNumber, err)
 	}
@@ -198,64 +198,92 @@ func matchLayout(layout, head []byte, sector uint64) ([]layoutChange, error) {
 	return out, nil
 }
 
-// volumeLetters returns the drive letter ("" for none) of each partition about to be re-added,
-// keyed by the byte offset where it will show up.
-func volumeLetters(diskNumber int, changes []layoutChange) map[uint64]string {
-	out := map[uint64]string{}
-	if len(changes) == 0 {
-		return out
-	}
+// rememberLetters notes the drive letter ("" for none) of every volume on the disk, by the byte
+// offset where it starts. It runs before volumes are dismounted, while Windows still knows them.
+func (d *PhysicalDiskDevice) rememberLetters() {
 	vols, err := enumerateMountedVolumes()
 	if err != nil {
-		return out
+		return
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.letters == nil {
+		d.letters = map[uint64]string{}
+	}
+	for _, v := range vols {
+		for _, ext := range v.extents {
+			if start, _, ok := extentRange(ext); ok && int(ext.DiskNumber) == d.diskNumber && (v.driveLetter != "" || d.letters[start] == "") {
+				d.letters[start] = v.driveLetter
+			}
+		}
+	}
+}
+
+// takeLetters returns the former letter of each partition about to be re-added, keyed by the
+// offset where it will show up.
+func (d *PhysicalDiskDevice) takeLetters(changes []layoutChange) map[uint64]string {
+	d.rememberLetters()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := map[uint64]string{}
 	for _, c := range changes {
 		if c.old == c.new {
 			continue
 		}
-		if v := findVolumeStartingAt(diskNumber, c.old.start, vols); v != nil {
-			out[c.new.start] = v.driveLetter
+		if letter, ok := d.letters[c.old.start]; ok {
+			out[c.new.start] = letter
 		}
 	}
+	d.letters = nil // offsets are about to change meaning
 	return out
 }
 
 // restoreLetters waits for the volumes to come back and gives each one its former drive letter.
+// Windows assigns letters on its own a moment after the volume shows up, sometimes replacing one
+// that looked right, so a letter only counts once it has stayed put for a while.
 func restoreLetters(diskNumber int, letters map[uint64]string) {
-	for attempt := 0; len(letters) > 0 && attempt < 40; attempt++ {
-		if attempt > 0 {
-			time.Sleep(250 * time.Millisecond)
-		}
+	const (
+		interval = 200 * time.Millisecond
+		stable   = 10
+	)
+	seen := map[uint64]int{}
+	for deadline := time.Now().Add(20 * time.Second); len(letters) > 0 && time.Now().Before(deadline); time.Sleep(interval) {
 		vols, err := enumerateMountedVolumes()
 		if err != nil {
 			continue
 		}
 		for start, want := range letters {
 			v := findVolumeStartingAt(diskNumber, start, vols)
+			if v != nil && strings.EqualFold(v.driveLetter, want) {
+				if seen[start]++; seen[start] >= stable {
+					delete(letters, start)
+				}
+				continue
+			}
+			seen[start] = 0
 			if v == nil {
 				continue
 			}
-			if v.driveLetter != "" && !strings.EqualFold(v.driveLetter, want) {
+			if v.driveLetter != "" {
 				removeDriveLetter(v.driveLetter)
 			}
-			if want == "" || strings.EqualFold(v.driveLetter, want) || setDriveLetter(want, v.volumeGUIDPath) {
-				delete(letters, start)
+			if want != "" {
+				setDriveLetter(want, v.volumeGUIDPath)
 			}
 		}
 	}
 }
 
-func setDriveLetter(letter, volumeRoot string) bool {
+func setDriveLetter(letter, volumeRoot string) {
 	mount, err := syscall.UTF16PtrFromString(letter + `\`)
 	if err != nil {
-		return false
+		return
 	}
 	vol, err := syscall.UTF16PtrFromString(ensureTrailingBackslash(volumeRoot))
 	if err != nil {
-		return false
+		return
 	}
-	r1, _, _ := procSetVolumeMountPointW.Call(uintptr(unsafe.Pointer(mount)), uintptr(unsafe.Pointer(vol)))
-	return r1 != 0
+	_, _, _ = procSetVolumeMountPointW.Call(uintptr(unsafe.Pointer(mount)), uintptr(unsafe.Pointer(vol)))
 }
 
 func removeDriveLetter(letter string) {

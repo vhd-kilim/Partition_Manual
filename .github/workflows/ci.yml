@@ -129,7 +129,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [Scattered, InUse]
+        test: [Scattered, InUse, MoveKeepsLetter]
 
     steps:
       - name: Checkout repository

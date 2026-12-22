@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/vhd-kilim/Partition_Manual/internal/disktools"
 	"github.com/vhd-kilim/Partition_Manual/internal/engine"
 	"github.com/vhd-kilim/Partition_Manual/internal/model"
 )
@@ -62,3 +63,37 @@ func EnsureVolumeDriveLetter(_ string) (string, func(), error) {
 func OnlineShrinkObstacles(_ context.Context, _ int, _ uint64, _ model.Partition, _ uint64) (model.ShrinkObstacles, error) {
 	return model.ShrinkObstacles{}, ErrNotWindows
 }
+
+// The remaining functions do nothing off Windows; disk images need none of them.
+
+func BringOnline(engine.BlockDevice) error { return nil }
+
+func TakeOffline(engine.BlockDevice) error { return nil }
+
+func VolumeLetters(int) map[uint64]string { return nil }
+
+func RestoreLetters(int, map[uint64]string) {}
+
+func FreeDriveLetters() []string { return []string{} }
+
+func SetDriveLetter(int, uint64, model.Partition, string) error { return ErrNotWindows }
+
+func SetVolumeLabel(int, uint64, model.Partition, string) error { return ErrNotWindows }
+
+func FormatPartition(int, uint64, model.Partition, model.FilesystemType, string, bool, func(int)) error {
+	return ErrNotWindows
+}
+
+func EnableBackupPrivileges() {}
+
+func ShowInExplorer(string) error { return ErrNotWindows }
+
+func ConvertRunningDiskToGPT(context.Context, int, bool) error { return ErrNotWindows }
+
+func OpenCloneSources(engine.BlockDevice, model.Disk, []model.Partition) ([]disktools.CopyItem, func(), error) {
+	return nil, func() {}, ErrNotWindows
+}
+
+func ProtectedDir(string) (string, error) { return "", ErrNotWindows }
+
+func StartInstaller(string) error { return ErrNotWindows }

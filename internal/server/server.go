@@ -19,13 +19,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/vhd-kilim/Partition_Manual/internal/disktools"
 	"github.com/vhd-kilim/Partition_Manual/internal/engine"
 	"github.com/vhd-kilim/Partition_Manual/internal/model"
 	"github.com/vhd-kilim/Partition_Manual/internal/planner"
 	"github.com/vhd-kilim/Partition_Manual/internal/preos"
 	"github.com/vhd-kilim/Partition_Manual/internal/table"
+	"github.com/vhd-kilim/Partition_Manual/internal/update"
+	"github.com/vhd-kilim/Partition_Manual/internal/usage"
 	"github.com/vhd-kilim/Partition_Manual/internal/win32"
 )
 
@@ -48,6 +52,8 @@ type Options struct {
 	// OnExit é chamado quando o servidor pede para o processo encerrar (por
 	// exemplo, depois de reabrir o programa como administrador via UAC).
 	OnExit func()
+	// SettingsPath is where the person's choices are kept ("" for the usual place).
+	SettingsPath string
 }
 
 type jobState struct {
@@ -57,6 +63,8 @@ type jobState struct {
 	subscribers map[chan model.ProgressEvent]struct{}
 	done        bool
 	cancel      context.CancelFunc
+	readOnly    bool // set before the job starts
+	cancelable  bool
 }
 
 func newJobState(id string, cancel context.CancelFunc) *jobState {
@@ -160,6 +168,14 @@ type Server struct {
 	port       int
 	url        string
 
+	lost      []disktools.Lost // found in the last search, on lostDisk
+	lostDisk  string
+	usage     *usage.Tree
+	usageRoot string // replaces the drive's root in tests
+	release   *update.Release
+	settings  *settingsStore
+	lastSeen  atomic.Int64
+
 	handler http.Handler
 	wg      sync.WaitGroup
 }
@@ -183,7 +199,10 @@ func New(opts Options) (*Server, error) {
 		version: version,
 		jobs:    make(map[string]*jobState),
 		plans:   make(map[string]*model.Plan),
+
+		settings: loadSettings(opts.SettingsPath),
 	}
+	s.lastSeen.Store(time.Now().UnixNano())
 
 	if err := s.initMode(); err != nil {
 		return nil, err
@@ -397,6 +416,25 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/preos/reboot", s.requireToken(false, s.handlePreOSReboot))
 	mux.HandleFunc("POST /api/preos/dismiss-result", s.requireToken(false, s.handlePreOSDismissResult))
 	mux.HandleFunc("GET /api/jobs/{id}/events", s.requireToken(true, s.handleJobEvents))
+	mux.HandleFunc("POST /api/jobs/{id}/cancel", s.requireToken(false, s.handleJobCancel))
+	mux.HandleFunc("POST /api/tools/{tool}", s.requireToken(false, s.handleTool))
+	mux.HandleFunc("GET /api/letters", s.requireToken(false, s.handleLetters))
+	mux.HandleFunc("POST /api/lost/scan", s.requireToken(false, s.handleLostScan))
+	mux.HandleFunc("GET /api/lost", s.requireToken(false, s.handleLostList))
+	mux.HandleFunc("GET /api/grow/options", s.requireToken(false, s.handleGrowOptions))
+	mux.HandleFunc("POST /api/plan/grow", s.requireToken(false, s.handlePlanGrow))
+	mux.HandleFunc("POST /api/clone/preview", s.requireToken(false, s.handleClonePreview))
+	mux.HandleFunc("POST /api/clone", s.requireToken(false, s.handleClone))
+	mux.HandleFunc("POST /api/usage/scan", s.requireToken(false, s.handleUsageScan))
+	mux.HandleFunc("GET /api/usage", s.requireToken(false, s.handleUsageList))
+	mux.HandleFunc("POST /api/usage/open", s.requireToken(false, s.handleUsageOpen))
+	mux.HandleFunc("GET /api/settings", s.requireToken(false, s.handleSettings))
+	mux.HandleFunc("POST /api/settings", s.requireToken(false, s.handleSettings))
+	mux.HandleFunc("GET /api/update", s.requireToken(false, s.handleUpdateCheck))
+	mux.HandleFunc("POST /api/update/install", s.requireToken(false, s.handleUpdateInstall))
+	mux.HandleFunc("GET /api/ping", s.requireToken(false, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
 	mux.HandleFunc("GET /api/audit", s.requireToken(false, s.handleAudit))
 
 	// Reject any unknown /api/* route with JSON 404 (still token-checked).
@@ -511,6 +549,7 @@ func (s *Server) requireToken(allowQuery bool, next http.HandlerFunc) http.Handl
 			writeJSONError(w, http.StatusUnauthorized, "Token de sessão ausente ou inválido. Abra a URL impressa pelo Partition Manual.")
 			return
 		}
+		s.lastSeen.Store(time.Now().UnixNano())
 		next(w, r)
 	}
 }
@@ -819,7 +858,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, diskErr.Error())
 		return
 	}
-	if mode == "physical" && !strings.EqualFold(strings.TrimSpace(req.ConfirmText), confirmPhrase) {
+	if mode == "physical" && confirmed(req.ConfirmText) != nil {
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Para modificar um disco físico, digite exatamente %s.", confirmPhrase))
 		return
@@ -1264,7 +1303,7 @@ func (s *Server) handlePreOSSchedule(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "O agendamento no Modo Pré-OS (WinRE/BCD) só pode ser feito para discos físicos no Windows elevado como Administrador.")
 		return
 	}
-	if !strings.EqualFold(strings.TrimSpace(req.ConfirmText), confirmPhrase) {
+	if confirmed(req.ConfirmText) != nil {
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Para agendar no Modo Pré-OS, digite exatamente %s.", confirmPhrase))
 		return
@@ -1478,6 +1517,16 @@ func openAndProbeImage(rawPath, defaultID string) (string, *model.Disk, error) {
 	}
 	disk.RecomputeGaps()
 	return absPath, &disk, nil
+}
+
+// reprobeImage reads the image again after a change of its partitions.
+func reprobeImage(path string, prev model.Disk) (model.Disk, error) {
+	dev, err := engine.OpenFileDevice(path, prev.LogicalSectorSize, true)
+	if err != nil {
+		return prev, err
+	}
+	defer func() { _ = dev.Close() }()
+	return disktools.ReadLayout(dev, prev)
 }
 
 func detectImageSectorSize(r io.ReaderAt, sizeBytes uint64) uint64 {

@@ -15,6 +15,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/vhd-kilim/Partition_Manual/internal/appwindow"
 	"github.com/vhd-kilim/Partition_Manual/internal/engine"
 	"github.com/vhd-kilim/Partition_Manual/internal/model"
 	"github.com/vhd-kilim/Partition_Manual/internal/planner"
@@ -24,11 +25,19 @@ import (
 	"github.com/vhd-kilim/Partition_Manual/internal/win32"
 )
 
-const appVersion = "1.3.0-beta.1"
+const (
+	appVersion = "1.4.0-beta.1"
+	appTitle   = "Partition Manual"
+)
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	attachConsole()
+	args := os.Args[1:]
+	if err := run(args); err != nil {
 		fmt.Fprintf(os.Stderr, "erro: %v\n", err)
+		if len(args) == 0 || args[0] == "gui" {
+			appwindow.Message(0, appTitle, fmt.Sprintf("O programa não pôde continuar: %v", err), true)
+		}
 		os.Exit(1)
 	}
 }
@@ -150,6 +159,11 @@ func cmdGUI(args []string) error {
 		}
 	}
 
+	// Only one copy at a time: two programs changing the same disk is asking for trouble.
+	if !*noBrowser && appwindow.FocusExisting() {
+		return nil
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	exitCtx, requestExit := context.WithCancel(ctx)
@@ -176,17 +190,15 @@ func cmdGUI(args []string) error {
 	_ = os.Stdout.Sync()
 
 	if !*noBrowser {
-		if err := openBrowser(url); err != nil {
-			fmt.Fprintf(os.Stderr, "aviso: não foi possível abrir o navegador automaticamente: %v\n", err)
-		}
+		showInterface(exitCtx, srv, url)
+	} else {
+		<-exitCtx.Done()
 	}
-
-	<-exitCtx.Done()
 
 	// A move in progress is finished (or stopped at a safe point) before exiting.
 	limit := 5 * time.Second
 	if srv.Busy() {
-		fmt.Fprintln(os.Stderr, "Terminando a operação em andamento antes de fechar. NÃO feche esta janela nem desligue o computador...")
+		fmt.Fprintln(os.Stderr, "Terminando a operação em andamento antes de fechar. NÃO desligue o computador...")
 		limit = 48 * time.Hour
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), limit)
@@ -195,6 +207,44 @@ func cmdGUI(args []string) error {
 		return fmt.Errorf("falha ao encerrar servidor: %w", err)
 	}
 	return nil
+}
+
+// showInterface opens the program window and returns when it is time to exit. Without WebView2 the
+// interface opens in a browser window, whose closing is noticed by the page going silent.
+func showInterface(exit context.Context, srv *server.Server, url string) {
+	err := appwindow.Run(appwindow.Options{
+		Title:    appTitle,
+		URL:      url,
+		Language: "pt-BR",
+		CanClose: func() string {
+			if exit.Err() == nil && srv.Busy() {
+				return srv.BusyReason()
+			}
+			return ""
+		},
+		Quit: exit.Done(),
+	})
+	if err == nil {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "aviso: %v; abrindo no navegador.\n", err)
+	if err := openBrowser(url); err != nil {
+		appwindow.Message(0, appTitle, fmt.Sprintf("Não foi possível abrir a interface: %v", err), true)
+		return
+	}
+	const silence = 3 * time.Minute // browsers slow timers down to one a minute in the background
+	tick := time.NewTicker(10 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-exit.Done():
+			return
+		case <-tick.C:
+			if !srv.Busy() && time.Since(srv.LastSeen()) > silence {
+				return
+			}
+		}
+	}
 }
 
 func cmdInspect(args []string) error {

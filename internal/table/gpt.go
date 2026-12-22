@@ -1212,3 +1212,6 @@ func ReadDiskLayout(r io.ReaderAt, disk *model.Disk) error {
 	disk.RecomputeGaps()
 	return nil
 }
+
+// NewGUID returns a random partition or disk GUID.
+func NewGUID() string { return FormatGUID(generateRandomGUID()) }

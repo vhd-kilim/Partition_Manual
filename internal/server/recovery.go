@@ -138,10 +138,3 @@ func (s *Server) modeSnapshot() string {
 	defer s.mu.RUnlock()
 	return s.mode
 }
-
-// Busy reports whether a job is running.
-func (s *Server) Busy() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.activeJobID != ""
-}

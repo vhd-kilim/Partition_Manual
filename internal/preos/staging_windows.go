@@ -92,6 +92,7 @@ func runTool(ctx context.Context, timeout time.Duration, name string, args ...st
 		defer cancel()
 	}
 	cmd := exec.CommandContext(cctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -583,7 +584,7 @@ func Schedule(ctx context.Context, plan *model.Plan, disks []model.Disk, opts Sc
 	if err := os.MkdirAll(pmDir, 0o755); err != nil {
 		return nil, fmt.Errorf("falha ao criar pasta no WIM: %w", err)
 	}
-	if err := copyFile(exePath, filepath.Join(pmDir, "PartitionManual.exe")); err != nil {
+	if err := copyExeAsConsole(exePath, filepath.Join(pmDir, "PartitionManual.exe")); err != nil {
 		return nil, fmt.Errorf("falha ao copiar executável para o WIM: %w", err)
 	}
 	manifestSrc := filepath.Join(filepath.Dir(exePath), "PartitionManual.exe.manifest")

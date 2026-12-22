@@ -1,6 +1,9 @@
 package ntfsmove
 
-import "math/bits"
+import (
+	"math/bits"
+	"sync"
+)
 
 type freeRun struct {
 	start, count int64
@@ -9,6 +12,7 @@ type freeRun struct {
 // freeSpace hands out free cluster runs. Runs are grouped by size (powers of two) so that
 // finding one stays cheap even on badly fragmented volumes.
 type freeSpace struct {
+	mu      sync.Mutex
 	buckets [64][]freeRun
 }
 
@@ -47,6 +51,12 @@ func bitmapUsed(bitmap []byte, c int64) bool {
 }
 
 func (f *freeSpace) add(r freeRun) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.put(r)
+}
+
+func (f *freeSpace) put(r freeRun) {
 	if r.count > 0 {
 		b := bits.Len64(uint64(r.count)) - 1
 		f.buckets[b] = append(f.buckets[b], r)
@@ -58,6 +68,8 @@ func (f *freeSpace) take(want int64) (freeRun, bool) {
 	if want <= 0 {
 		return freeRun{}, false
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	fits := bits.Len64(uint64(want - 1)) // every run in this bucket or above holds want clusters
 	pick := -1
 	for b := fits; b < len(f.buckets); b++ {
@@ -78,7 +90,7 @@ func (f *freeSpace) take(want int64) (freeRun, bool) {
 	r := list[len(list)-1]
 	f.buckets[pick] = list[:len(list)-1]
 	if r.count > want {
-		f.add(freeRun{r.start + want, r.count - want})
+		f.put(freeRun{r.start + want, r.count - want})
 		r.count = want
 	}
 	return r, true

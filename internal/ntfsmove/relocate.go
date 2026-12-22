@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -17,7 +19,7 @@ type Owner struct {
 	Name   string
 }
 
-// Volume is the mounted NTFS volume being emptied.
+// Volume is the mounted NTFS volume being emptied. Bitmap and Open may be called concurrently.
 type Volume interface {
 	// RecordCount returns how many records the MFT holds.
 	RecordCount() (uint64, error)
@@ -70,6 +72,7 @@ const (
 	maxPasses  = 8
 	moveChunk  = 16384 // clusters per driver call: 64 MiB with 4 KiB clusters
 	maxRetries = 8
+	workers    = 4
 )
 
 var passDelay = 500 * time.Millisecond
@@ -174,22 +177,15 @@ func Relocate(ctx context.Context, vol Volume, limit int64, progress func(done, 
 		}
 		total := done + left
 
-		var failed []Item
 		before := done
-		for _, it := range items {
-			err := moveItem(ctx, vol, space, it, limit, func(n int64) {
-				done += n
-				if progress != nil {
-					progress(done, max(total, done))
-				}
-			})
-			if ctx.Err() != nil {
-				return ctx.Err()
+		failed := moveAll(ctx, vol, space, items, limit, func(n int64) {
+			done += n
+			if progress != nil {
+				progress(done, max(total, done))
 			}
-			if err != nil {
-				it.Err = err
-				failed = append(failed, it)
-			}
+		})
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		// Files in use may change between looking and moving, so failures get another chance;
 		// two passes in a row without moving anything mean the rest really is stuck.
@@ -217,6 +213,39 @@ func Relocate(ctx context.Context, vol Volume, limit int64, progress func(done, 
 }
 
 var errNoSpace = errors.New("não há espaço livre suficiente dentro do novo tamanho para guardar os arquivos do final da partição")
+
+// moveAll relocates items with a few workers, which matters on volumes full of small files.
+// moved is never called concurrently.
+func moveAll(ctx context.Context, vol Volume, space *freeSpace, items []Item, limit int64, moved func(int64)) (failed []Item) {
+	var mu sync.Mutex
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				i := int(next.Add(1)) - 1
+				if i >= len(items) {
+					return
+				}
+				it := items[i]
+				it.Err = moveItem(ctx, vol, space, it, limit, func(n int64) {
+					mu.Lock()
+					defer mu.Unlock()
+					moved(n)
+				})
+				if it.Err != nil {
+					mu.Lock()
+					failed = append(failed, it)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return failed
+}
 
 func moveItem(ctx context.Context, vol Volume, space *freeSpace, it Item, limit int64, moved func(int64)) error {
 	f, err := vol.Open(it.Owner, it.Path)

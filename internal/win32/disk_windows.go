@@ -229,22 +229,6 @@ func (d *PhysicalDiskDevice) Close() error {
 	return syscall.CloseHandle(d.handle)
 }
 
-// RefreshOSPartitionTable makes Windows adopt the partition table written to the disk.
-func (d *PhysicalDiskDevice) RefreshOSPartitionTable() error {
-	if d.announceLayout() == nil {
-		return nil
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed {
-		return errors.New("dispositivo de disco fechado")
-	}
-	if _, err := deviceIoControl(d.handle, IOCTL_DISK_UPDATE_PROPERTIES, nil, nil); err != nil {
-		return fmt.Errorf("IOCTL_DISK_UPDATE_PROPERTIES em PhysicalDrive%d: %w", d.diskNumber, err)
-	}
-	return nil
-}
-
 // TrimRange sends IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES (DeviceDsmAction_Trim) for [startByte, startByte+lengthBytes).
 func (d *PhysicalDiskDevice) TrimRange(startByte, lengthBytes uint64) error {
 	if d.readOnly {

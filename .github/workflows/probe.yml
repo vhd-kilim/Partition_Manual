@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [ProbeLayout]
+        test: [Scattered, InUse, RunningWindows]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

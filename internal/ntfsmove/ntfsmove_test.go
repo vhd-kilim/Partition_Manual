@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf16"
 )
@@ -25,6 +26,7 @@ type fakeFile struct {
 
 // fakeVolume keeps a volume in memory and produces real MFT records for it.
 type fakeVolume struct {
+	mu      sync.Mutex
 	files   map[uint64]*fakeFile
 	bitmap  []byte
 	data    []uint32 // content of each cluster
@@ -172,7 +174,11 @@ func buildRecord(num, base uint64, f *fakeFile, extents []Extent, withName bool)
 }
 
 func (v *fakeVolume) RecordCount() (uint64, error) { return v.records, nil }
-func (v *fakeVolume) Bitmap() ([]byte, error)      { return append([]byte(nil), v.bitmap...), nil }
+func (v *fakeVolume) Bitmap() ([]byte, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append([]byte(nil), v.bitmap...), nil
+}
 
 func (v *fakeVolume) ReadRecord(n uint64) (uint64, []byte, error) {
 	for ; ; n-- {
@@ -212,6 +218,8 @@ func (h *fakeHandle) Close() error               { return nil }
 func (h *fakeHandle) Extents() ([]Extent, error) { return append([]Extent(nil), h.f.extents...), nil }
 
 func (h *fakeHandle) Move(vcn, lcn, count int64) error {
+	h.v.mu.Lock()
+	defer h.v.mu.Unlock()
 	if h.f.pinned {
 		return errors.New("pinned")
 	}

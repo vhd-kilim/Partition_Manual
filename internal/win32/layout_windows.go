@@ -7,65 +7,105 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
 )
 
 const (
 	IOCTL_DISK_GET_DRIVE_LAYOUT_EX uint32 = 0x00070050 // CTL_CODE(0x07, 0x0014, 0, 0)
-	IOCTL_DISK_SET_DRIVE_LAYOUT_EX uint32 = 0x0007C054 // CTL_CODE(0x07, 0x0015, 0, 3)
+	IOCTL_DISK_GROW_PARTITION      uint32 = 0x0007C0D0 // CTL_CODE(0x07, 0x0034, 0, 3)
 
 	// DRIVE_LAYOUT_INFORMATION_EX: 48-byte header followed by 144-byte PARTITION_INFORMATION_EX.
 	layoutHeaderSize = 48
 	layoutEntrySize  = 144
 )
 
-type rawEntry struct {
-	start, length uint64 // sectors
+// byteRange is where a partition lies on the disk, in bytes.
+type byteRange struct {
+	start, length uint64
 }
 
-// announceLayout tells Windows about the partition table already written to the disk. Unlike a
-// plain re-read (IOCTL_DISK_UPDATE_PROPERTIES), which removes and re-adds every volume that
-// changed, this resizes mounted volumes in place: they keep their letter and stay usable.
-func (d *PhysicalDiskDevice) announceLayout() error {
-	layout := make([]byte, layoutHeaderSize+256*layoutEntrySize)
-	returned, err := deviceIoControl(d.handle, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, nil, layout)
-	if err != nil {
-		return fmt.Errorf("IOCTL_DISK_GET_DRIVE_LAYOUT_EX: %w", err)
-	}
-	layout = layout[:returned]
+// layoutChange is a partition as Windows knows it and as the table on disk now describes it.
+type layoutChange struct {
+	number   uint32
+	old, new byteRange
+}
 
-	// Windows writes the table again on its own terms (it may reorder entries, for one), so
-	// keep ours to put back afterwards.
-	headLen := max(uint64(1<<20), 64*d.sectorSize)
-	if headLen*2 > d.sizeBytes {
-		return errors.New("disco pequeno demais")
+// RefreshOSPartitionTable makes Windows adopt the partition table written to the disk.
+//
+// A plain re-read (IOCTL_DISK_UPDATE_PROPERTIES) removes and re-adds every volume that changed,
+// pulling it from under its open files and often giving it another drive letter. So partitions
+// that only changed size are resized in place, and moved ones get their letter back.
+func (d *PhysicalDiskDevice) RefreshOSPartitionTable() error {
+	d.mu.Lock()
+	closed := d.closed
+	d.mu.Unlock()
+	if closed {
+		return errors.New("dispositivo de disco fechado")
 	}
-	head, tail := make([]byte, headLen), make([]byte, 33*max(d.sectorSize, 512))
-	tailOff := int64(d.sizeBytes/d.sectorSize*d.sectorSize) - int64(len(tail))
+
+	changes, err := d.pendingLayoutChanges()
+	if err == nil {
+		moved, resizeErr := d.resizeInPlace(changes)
+		if resizeErr == nil && !moved {
+			return nil
+		}
+	}
+	letters := volumeLetters(d.diskNumber, changes)
+	if _, err := deviceIoControl(d.handle, IOCTL_DISK_UPDATE_PROPERTIES, nil, nil); err != nil {
+		return fmt.Errorf("IOCTL_DISK_UPDATE_PROPERTIES em PhysicalDrive%d: %w", d.diskNumber, err)
+	}
+	restoreLetters(d.diskNumber, letters)
+	return nil
+}
+
+// resizeInPlace applies the size changes and reports whether some partition also moved.
+func (d *PhysicalDiskDevice) resizeInPlace(changes []layoutChange) (moved bool, err error) {
+	// Windows writes the table on its own terms; ours goes back afterwards if it differs.
+	head := make([]byte, d.tableAreaSize())
+	tail := make([]byte, 33*d.sectorSize)
+	tailOff := int64((d.sizeBytes/d.sectorSize - 33) * d.sectorSize)
 	if _, err := d.ReadAt(head, 0); err != nil {
-		return err
+		return false, err
 	}
 	if _, err := d.ReadAt(tail, tailOff); err != nil {
-		return err
+		return false, err
 	}
-
-	if err := patchLayout(layout, head, d.sectorSize); err != nil {
-		return err
+	resized := false
+	for _, growing := range []bool{false, true} { // make room first
+		for _, c := range changes {
+			if c.old.start != c.new.start {
+				moved = true
+				continue
+			}
+			if c.old.length == c.new.length || (c.new.length > c.old.length) != growing {
+				continue
+			}
+			var in [16]byte // DISK_GROW_PARTITION; a negative amount shrinks
+			binary.LittleEndian.PutUint32(in[:], c.number)
+			binary.LittleEndian.PutUint64(in[8:], c.new.length-c.old.length)
+			resized = true
+			if _, ioErr := deviceIoControl(d.handle, IOCTL_DISK_GROW_PARTITION, in[:], nil); ioErr != nil {
+				err = errors.Join(err, fmt.Errorf("IOCTL_DISK_GROW_PARTITION: %w", ioErr))
+			}
+		}
 	}
-	if _, err := deviceIoControl(d.handle, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, layout, nil); err != nil {
-		return fmt.Errorf("IOCTL_DISK_SET_DRIVE_LAYOUT_EX: %w", err)
+	if resized {
+		err = errors.Join(err, d.restoreTable(head, 0))
+		if string(head[d.sectorSize:d.sectorSize+8]) == "EFI PART" {
+			err = errors.Join(err, d.restoreTable(tail, tailOff))
+		}
 	}
-
-	return errors.Join(d.restoreTable(head[:tableHeadSize(head, d.sectorSize)], 0), d.restoreTable(tail, tailOff))
+	return moved, err
 }
 
-// tableHeadSize is how much of the start of the disk holds partition table data.
-func tableHeadSize(head []byte, sector uint64) uint64 {
-	if string(head[sector:sector+8]) != "EFI PART" {
-		return sector
-	}
-	h := head[sector:]
-	end := binary.LittleEndian.Uint64(h[72:])*sector + uint64(binary.LittleEndian.Uint32(h[80:]))*uint64(binary.LittleEndian.Uint32(h[84:]))
-	return min((end+sector-1)/sector*sector, uint64(len(head)))
+// tableAreaSize covers the partition table at the start of the disk: one sector on MBR, and on
+// GPT also the header and its (always 16 KiB) entries.
+func (d *PhysicalDiskDevice) tableAreaSize() uint64 {
+	entries := (uint64(16384) + d.sectorSize - 1) / d.sectorSize
+	return (2 + entries) * d.sectorSize
 }
 
 func (d *PhysicalDiskDevice) restoreTable(want []byte, off int64) error {
@@ -80,67 +120,146 @@ func (d *PhysicalDiskDevice) restoreTable(want []byte, off int64) error {
 	return err
 }
 
-// patchLayout updates the layout Windows has in memory with the geometry found in the table on
-// disk. It fails unless both list exactly the same partitions.
-func patchLayout(layout, head []byte, sector uint64) error {
+func (d *PhysicalDiskDevice) pendingLayoutChanges() ([]layoutChange, error) {
+	layout := make([]byte, layoutHeaderSize+256*layoutEntrySize)
+	returned, err := deviceIoControl(d.handle, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, nil, layout)
+	if err != nil {
+		return nil, fmt.Errorf("IOCTL_DISK_GET_DRIVE_LAYOUT_EX: %w", err)
+	}
+	head := make([]byte, d.tableAreaSize())
+	if _, err := d.ReadAt(head, 0); err != nil {
+		return nil, err
+	}
+	return matchLayout(layout[:returned], head, d.sectorSize)
+}
+
+// matchLayout pairs the layout Windows has in memory with the table read from the disk. It fails
+// unless both list exactly the same partitions.
+func matchLayout(layout, head []byte, sector uint64) ([]layoutChange, error) {
 	le := binary.LittleEndian
 	mismatch := errors.New("a tabela em memória do Windows não corresponde à do disco")
 	if len(layout) < layoutHeaderSize || uint64(len(head)) < 2*sector {
-		return mismatch
+		return nil, mismatch
 	}
 	count := int(le.Uint32(layout[4:]))
-	if layoutHeaderSize+count*layoutEntrySize > len(layout) {
-		return mismatch
+	if count > 1024 || layoutHeaderSize+count*layoutEntrySize > len(layout) {
+		return nil, mismatch
 	}
 
-	entries := map[string]rawEntry{} // GPT: by partition GUID; MBR: by slot
+	onDisk := map[string]byteRange{} // GPT: by partition GUID; MBR: by slot
 	gpt := le.Uint32(layout) == 1
 	if gpt {
 		h := head[sector:]
 		off, num, size := le.Uint64(h[72:])*sector, uint64(le.Uint32(h[80:])), uint64(le.Uint32(h[84:]))
 		if string(h[:8]) != "EFI PART" || size < 128 || size > 4096 || num > 4096 || off > uint64(len(head)) || off+num*size > uint64(len(head)) {
-			return mismatch
+			return nil, mismatch
 		}
 		for i := uint64(0); i < num; i++ {
 			e := head[off+i*size:]
 			if [16]byte(e[:16]) != [16]byte{} {
 				first, last := le.Uint64(e[32:]), le.Uint64(e[40:])
-				entries[string(e[16:32])] = rawEntry{first, last - first + 1}
+				onDisk[string(e[16:32])] = byteRange{first * sector, (last - first + 1) * sector}
 			}
 		}
 	} else {
-		for i := 0; i < 4; i++ {
-			e := head[446+i*16:]
-			if e[4] != 0 {
-				entries[string(rune('0'+i))] = rawEntry{uint64(le.Uint32(e[8:])), uint64(le.Uint32(e[12:]))}
+		for i := range 4 {
+			if e := head[446+i*16:]; e[4] != 0 {
+				onDisk[fmt.Sprint(i)] = byteRange{uint64(le.Uint32(e[8:])) * sector, uint64(le.Uint32(e[12:])) * sector}
 			}
 		}
 	}
 
-	seen := 0
-	for i := 0; i < count; i++ {
+	var out []layoutChange
+	for i := range count {
 		e := layout[layoutHeaderSize+i*layoutEntrySize:][:layoutEntrySize]
 		key := string(e[48:64])
 		if !gpt {
 			if i >= 4 {
 				break // logical partitions never change
 			}
-			key = string(rune('0' + i))
+			key = fmt.Sprint(i)
 			if e[32] == 0 {
 				continue
 			}
 		}
-		raw, ok := entries[key]
+		now, ok := onDisk[key]
 		if !ok {
-			return mismatch
+			return nil, mismatch
 		}
-		seen++
-		le.PutUint64(e[8:], raw.start*sector)
-		le.PutUint64(e[16:], raw.length*sector)
-		e[28] = 1 // RewritePartition
+		out = append(out, layoutChange{
+			number: le.Uint32(e[24:]),
+			old:    byteRange{le.Uint64(e[8:]), le.Uint64(e[16:])},
+			new:    now,
+		})
 	}
-	if seen != len(entries) {
-		return mismatch
+	if len(out) != len(onDisk) {
+		return nil, mismatch
 	}
-	return nil
+	return out, nil
+}
+
+// volumeLetters returns the drive letter ("" for none) of each partition about to be re-added,
+// keyed by the byte offset where it will show up.
+func volumeLetters(diskNumber int, changes []layoutChange) map[uint64]string {
+	out := map[uint64]string{}
+	if len(changes) == 0 {
+		return out
+	}
+	vols, err := enumerateMountedVolumes()
+	if err != nil {
+		return out
+	}
+	for _, c := range changes {
+		if c.old == c.new {
+			continue
+		}
+		if v := findVolumeStartingAt(diskNumber, c.old.start, vols); v != nil {
+			out[c.new.start] = v.driveLetter
+		}
+	}
+	return out
+}
+
+// restoreLetters waits for the volumes to come back and gives each one its former drive letter.
+func restoreLetters(diskNumber int, letters map[uint64]string) {
+	for attempt := 0; len(letters) > 0 && attempt < 40; attempt++ {
+		if attempt > 0 {
+			time.Sleep(250 * time.Millisecond)
+		}
+		vols, err := enumerateMountedVolumes()
+		if err != nil {
+			continue
+		}
+		for start, want := range letters {
+			v := findVolumeStartingAt(diskNumber, start, vols)
+			if v == nil {
+				continue
+			}
+			if v.driveLetter != "" && !strings.EqualFold(v.driveLetter, want) {
+				removeDriveLetter(v.driveLetter)
+			}
+			if want == "" || strings.EqualFold(v.driveLetter, want) || setDriveLetter(want, v.volumeGUIDPath) {
+				delete(letters, start)
+			}
+		}
+	}
+}
+
+func setDriveLetter(letter, volumeRoot string) bool {
+	mount, err := syscall.UTF16PtrFromString(letter + `\`)
+	if err != nil {
+		return false
+	}
+	vol, err := syscall.UTF16PtrFromString(ensureTrailingBackslash(volumeRoot))
+	if err != nil {
+		return false
+	}
+	r1, _, _ := procSetVolumeMountPointW.Call(uintptr(unsafe.Pointer(mount)), uintptr(unsafe.Pointer(vol)))
+	return r1 != 0
+}
+
+func removeDriveLetter(letter string) {
+	if mount, err := syscall.UTF16PtrFromString(letter + `\`); err == nil {
+		_, _, _ = procDeleteVolumeMountPointW.Call(uintptr(unsafe.Pointer(mount)))
+	}
 }

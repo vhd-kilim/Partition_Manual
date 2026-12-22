@@ -35,15 +35,15 @@ func ps(t *testing.T, script string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// newVirtualDisk attaches a fresh GPT virtual disk with a single NTFS partition mounted at T:.
-func newVirtualDisk(t *testing.T, sizeMB, partMB int) (disk int) {
+// newVirtualDisk attaches a fresh virtual disk with a single NTFS partition mounted at T:.
+func newVirtualDisk(t *testing.T, style string, sizeMB, partMB int) (disk int) {
 	t.Helper()
 	if os.Getenv("PM_REAL_NTFS") != "1" {
 		t.Skip("PM_REAL_NTFS != 1")
 	}
 	vhd := filepath.Join(t.TempDir(), "disk.vhdx")
 	script := filepath.Join(t.TempDir(), "dp.txt")
-	if err := os.WriteFile(script, []byte(fmt.Sprintf("create vdisk file=\"%s\" maximum=%d type=expandable\r\nattach vdisk\r\nconvert gpt\r\n", vhd, sizeMB)), 0o600); err != nil {
+	if err := os.WriteFile(script, []byte(fmt.Sprintf("create vdisk file=\"%s\" maximum=%d type=expandable\r\nattach vdisk\r\nconvert %s\r\n", vhd, sizeMB, style)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := exec.Command("diskpart", "/s", script).CombinedOutput(); err != nil {
@@ -241,7 +241,7 @@ func checkVolume(t *testing.T, want map[string][32]byte) {
 }
 
 func TestRealShrinkScatteredVolume(t *testing.T) {
-	n := newVirtualDisk(t, 3072, 2800)
+	n := newVirtualDisk(t, "gpt", 3072, 2800)
 	fillScattered(t, rand.New(rand.NewSource(1)))
 	want := hashTree(t, `T:\data`)
 	p := ntfsPartition(t, findDisk(t, n))
@@ -294,7 +294,7 @@ func TestRealShrinkScatteredVolume(t *testing.T) {
 
 // A file held open without sharing is still relocated: the driver moves it underneath.
 func TestRealShrinkInUse(t *testing.T) {
-	n := newVirtualDisk(t, 1500, 1400)
+	n := newVirtualDisk(t, "mbr", 1500, 1400)
 	fillScattered(t, rand.New(rand.NewSource(2)))
 	want := hashTree(t, `T:\data`)
 	for p := range want {
@@ -320,11 +320,16 @@ func TestRealShrinkInUse(t *testing.T) {
 			}
 		}
 	}()
+	began := time.Now()
 	err := shrinkWithPlan(t, n, p.MinSizeBytes+32<<20)
+	t.Logf("shrink took %v: %v", time.Since(began), err)
 	close(stop)
 	<-stopped
 	if err != nil {
 		t.Fatal(err)
+	}
+	if after := ntfsPartition(t, findDisk(t, n)); after.DriveLetter != "T:" || after.SizeBytes >= p.SizeBytes {
+		t.Errorf("letter %s, size %d", after.DriveLetter, after.SizeBytes)
 	}
 }
 

@@ -186,9 +186,6 @@ func Relocate(ctx context.Context, vol Volume, limit int64, progress func(done, 
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if errors.Is(err, errNoSpace) {
-				return err
-			}
 			if err != nil {
 				it.Err = err
 				failed = append(failed, it)
@@ -198,6 +195,11 @@ func Relocate(ctx context.Context, vol Volume, limit int64, progress func(done, 
 		// two passes in a row without moving anything mean the rest really is stuck.
 		noProgress := done == before
 		if len(failed) > 0 && ((noProgress && stuck) || pass+1 >= maxPasses) {
+			for _, it := range failed {
+				if errors.Is(it.Err, errNoSpace) {
+					return errNoSpace
+				}
+			}
 			return &BlockedError{Items: failed}
 		}
 		if len(failed) == 0 && pass+1 >= maxPasses {
@@ -245,10 +247,10 @@ func moveItem(ctx context.Context, vol Volume, space *freeSpace, it Item, limit 
 				}
 				n := min(run.count, moveChunk)
 				if err := f.Move(e.VCN, run.start, n); err != nil {
-					// Someone may have taken the destination first; if so, use another one.
+					// Someone may have taken the destination first; if so, use what is left of it.
 					retries++
-					if retries > maxRetries || !targetTaken(vol, run.start, n) {
-						space.add(run)
+					taken := returnUnused(vol, space, run, limit)
+					if retries > maxRetries || !taken {
 						return err
 					}
 					break
@@ -262,23 +264,29 @@ func moveItem(ctx context.Context, vol Volume, space *freeSpace, it Item, limit 
 	return nil
 }
 
-func targetTaken(vol Volume, lcn, count int64) bool {
+// returnUnused gives back the part of run that is still free and reports whether any of it
+// was taken by someone else.
+func returnUnused(vol Volume, space *freeSpace, run freeRun, limit int64) (taken bool) {
 	bitmap, err := vol.Bitmap()
 	if err != nil {
 		return false
 	}
-	for c := lcn; c < lcn+count && c/8 < int64(len(bitmap)); c++ {
+	start := run.start
+	for c := run.start; c < min(run.start+run.count, limit, int64(len(bitmap))*8); c++ {
 		if bitmapUsed(bitmap, c) {
-			return true
+			taken = true
+			space.add(freeRun{start, c - start})
+			start = c + 1
 		}
 	}
-	return false
+	space.add(freeRun{start, run.start + run.count - start})
+	return taken
 }
 
 // FixedEnd returns the first cluster after the metadata the driver cannot relocate.
 func FixedEnd(vol Volume) (int64, error) {
 	var end int64
-	for _, n := range []uint64{RecordMFT, RecordMFTMirr, RecordLogFile, RecordBoot} {
+	for _, n := range []uint64{RecordMFT, RecordMFTMirr, RecordLogFile, RecordBitmap, RecordBoot} {
 		number, raw, err := vol.ReadRecord(n)
 		if err != nil {
 			return 0, err

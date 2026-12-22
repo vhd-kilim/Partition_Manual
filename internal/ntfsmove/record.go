@@ -25,6 +25,7 @@ const (
 	RecordMFTMirr = 1
 	RecordLogFile = 2
 	RecordRoot    = 5
+	RecordBitmap  = 6
 	RecordBoot    = 7
 )
 

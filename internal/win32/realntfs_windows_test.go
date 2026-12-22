@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/vhd-kilim/Partition_Manual/internal/engine"
 	"github.com/vhd-kilim/Partition_Manual/internal/model"
@@ -199,6 +200,18 @@ func shrinkWithPlan(t *testing.T, n int, newSize uint64) error {
 
 func checkVolume(t *testing.T, want map[string][32]byte) {
 	t.Helper()
+	began := time.Now()
+	for {
+		_, err := os.Stat(`T:\data`)
+		if err == nil {
+			break
+		}
+		if time.Since(began) > 30*time.Second {
+			t.Fatalf("T: did not come back: %v\n%s", err, ps(t, "Get-Partition | Format-Table; Get-Volume | Format-Table UniqueId,DriveLetter,FileSystem,HealthStatus,Size"))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Logf("T: available after %v", time.Since(began))
 	got := hashTree(t, `T:\data`)
 	if len(got) != len(want) {
 		t.Fatalf("%d files, want %d", len(got), len(want))
@@ -243,7 +256,7 @@ func TestRealShrinkScatteredVolume(t *testing.T) {
 }
 
 // A file held open without sharing is still relocated: the driver moves it underneath.
-func TestRealShrinkWithFilesInUse(t *testing.T) {
+func TestRealShrinkInUse(t *testing.T) {
 	n := newVirtualDisk(t, 1500, 1400)
 	fillScattered(t, rand.New(rand.NewSource(2)))
 	want := hashTree(t, `T:\data`)
@@ -278,6 +291,59 @@ func TestRealShrinkWithFilesInUse(t *testing.T) {
 	}
 }
 
+// The volume Windows itself is running from, on a throwaway machine.
+func TestRealShrinkRunningWindows(t *testing.T) {
+	if os.Getenv("PM_REAL_NTFS_SYSTEM") != "1" {
+		t.Skip("PM_REAL_NTFS_SYSTEM != 1")
+	}
+	disks, err := EnumerateDisks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range disks {
+		for _, p := range d.Partitions {
+			t.Logf("disk %d %s %s %s size=%d used=%d min=%d active=%v", d.DiskNumber, d.TableType, p.DriveLetter, p.Filesystem, p.SizeBytes>>20, p.UsedBytes>>20, p.MinSizeBytes>>20, p.IsActiveOS)
+		}
+	}
+	for _, d := range disks {
+		for _, p := range d.Partitions {
+			if !p.IsActiveOS {
+				continue
+			}
+			t.Logf("Disk Management minimum: %s MiB", ps(t, "[math]::Round((Get-PartitionSupportedSize -DriveLetter C).SizeMin/1MB)"))
+			began := time.Now()
+			obs, err := OnlineShrinkObstacles(context.Background(), d.DiskNumber, d.LogicalSectorSize, p, p.MinSizeBytes)
+			t.Logf("obstacles at minimum: %+v err=%v in %v", obs, err, time.Since(began))
+			plan, err := planner.PlanResize(d, model.ResizeRequest{PartitionID: p.ID, NewSizeBytes: p.MinSizeBytes + 4<<30})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dev, err := OpenPhysicalDisk(d.DiskNumber, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = dev.Close() }()
+			began = time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			last := ""
+			_, err = engine.ExecutePlan(ctx, dev, plan, engine.ExecOptions{
+				JournalPath: filepath.Join(t.TempDir(), "journal.json"),
+				OnProgress:  func(ev model.ProgressEvent) { last = ev.Message },
+			})
+			t.Logf("shrink of C: took %v, last: %s", time.Since(began), last)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Log(ps(t, "Get-Partition | Format-Table; Get-Volume -DriveLetter C | Format-List Size,SizeRemaining,HealthStatus"))
+			out, err := exec.Command("chkdsk", "C:").CombinedOutput()
+			t.Logf("chkdsk C: %v\n%s", err, out)
+			return
+		}
+	}
+	t.Fatal("running Windows not found")
+}
+
 // describeEnd logs which metadata can be moved, to keep FixedEnd honest.
 func describeEnd(t *testing.T) {
 	t.Helper()
@@ -293,6 +359,16 @@ func describeEnd(t *testing.T) {
 	}
 	fixed, err := ntfsmove.FixedEnd(vol)
 	t.Logf("clusters=%d fixedEnd=%d err=%v", vol.data.TotalClusters, fixed, err)
+	if f, err := vol.Open(ntfsmove.Owner{Record: 0, Seq: 1, Type: 0x80}, `\$MFT`); err == nil {
+		bm, _ := vol.Bitmap()
+		for c := vol.data.TotalClusters / 2; c < vol.data.TotalClusters; c++ {
+			if bm[c/8]&(1<<(c%8)) == 0 {
+				t.Logf("moving the start of the MFT: vcn0=%v vcn4=%v vcn16=%v", f.Move(0, c, 1), f.Move(4, c, 1), f.Move(16, c, 1))
+				break
+			}
+		}
+		_ = f.Close()
+	}
 	for rec := uint64(0); rec < 40; rec++ {
 		number, raw, err := vol.ReadRecord(rec)
 		if err != nil || number != rec {

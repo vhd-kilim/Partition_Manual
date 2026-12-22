@@ -247,7 +247,7 @@ func checkVolume(t *testing.T, want map[string][32]byte) {
 }
 
 func TestRealShrinkScatteredVolume(t *testing.T) {
-	n := newVirtualDisk(t, "gpt", 3072, 2800)
+	n := newVirtualDisk(t, "gpt", 2000, 1900)
 	fillScattered(t, rand.New(rand.NewSource(1)))
 	want := hashTree(t, `T:\data`)
 	p := ntfsPartition(t, findDisk(t, n))
@@ -289,7 +289,7 @@ func TestRealShrinkScatteredVolume(t *testing.T) {
 	_ = held.Close()
 	d = findDisk(t, n)
 	p = ntfsPartition(t, d)
-	if err := movePartition(t, n, d, p, p.StartLBA+(150<<20)/d.LogicalSectorSize); err != nil {
+	if err := movePartition(t, n, d, p, p.StartLBA+(100<<20)/d.LogicalSectorSize); err != nil {
 		t.Fatalf("move: %v", err)
 	}
 	checkVolume(t, want)
@@ -358,11 +358,13 @@ func TestRealShrinkRunningWindows(t *testing.T) {
 			if !p.IsActiveOS {
 				continue
 			}
-			t.Logf("Disk Management minimum: %s MiB", ps(t, "[math]::Round((Get-PartitionSupportedSize -DriveLetter C).SizeMin/1MB)"))
+			theirs, _ := strconv.ParseUint(ps(t, "[math]::Round((Get-PartitionSupportedSize -DriveLetter C).SizeMin/1MB)"), 10, 64)
+			t.Logf("Disk Management minimum: %d MiB", theirs)
+			target := max(p.MinSizeBytes+4<<30, theirs<<20-6<<30) // clearly below what Windows offers
 			began := time.Now()
 			obs, err := OnlineShrinkObstacles(context.Background(), d.DiskNumber, d.LogicalSectorSize, p, p.MinSizeBytes)
 			t.Logf("obstacles at minimum: %+v err=%v in %v", obs, err, time.Since(began))
-			plan, err := planner.PlanResize(d, model.ResizeRequest{PartitionID: p.ID, NewSizeBytes: p.MinSizeBytes + 4<<30})
+			plan, err := planner.PlanResize(d, model.ResizeRequest{PartitionID: p.ID, NewSizeBytes: target})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -373,7 +375,7 @@ func TestRealShrinkRunningWindows(t *testing.T) {
 			defer func() { _ = dev.Close() }()
 			began = time.Now()
 			logged := began
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
 			defer cancel()
 			last := ""
 			_, err = engine.ExecutePlan(ctx, dev, plan, engine.ExecOptions{

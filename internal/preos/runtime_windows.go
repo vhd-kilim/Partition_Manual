@@ -118,7 +118,7 @@ func defaultRunnerDeps() RunnerDeps {
 			if err != nil {
 				return "", false
 			}
-			return filepath.Join(volRoot, "PartitionManual-Journal"), true
+			return filepath.Join(volRoot, JournalDirName), true
 		},
 
 		RepairBoot: func(plan model.Plan, targetDisk model.Disk, logf func(string)) ([]string, error) {
@@ -227,35 +227,41 @@ func defaultRunnerDeps() RunnerDeps {
 		},
 
 		WriteResultToWindows: func(meta *Meta, plan model.Plan, res *RunResult, logf func(string)) error {
-			diskNum, matched, err := win32.FindDiskByIdentity(plan.AfterDisk)
+			target := plan.AfterDisk
+			if meta != nil && meta.StagingPartEndLBA != 0 {
+				target = model.Disk{
+					SizeBytes:         meta.StagingDiskSize,
+					LogicalSectorSize: meta.StagingSectorSize,
+					DiskGUID:          meta.StagingDiskGUID,
+					MBRSignature:      meta.StagingMBRSignature,
+					TableType:         model.TableMBR,
+				}
+				if meta.StagingDiskGUID != "" {
+					target.TableType = model.TableGPT
+				}
+			}
+			if target.TableType == "" {
+				return fmt.Errorf("sem metadados para localizar o Windows")
+			}
+			diskNum, matched, err := win32.FindDiskByIdentity(target)
 			if err != nil {
 				return err
 			}
-			sec := plan.AfterDisk.LogicalSectorSize
-			if sec == 0 {
-				sec = matched.LogicalSectorSize
-			}
-			var winPart model.Partition
-			for _, p := range plan.AfterDisk.Partitions {
-				if p.IsActiveOS || p.OSRole == model.RoleWindowsActive {
-					winPart = p
-					break
-				}
-			}
-			if winPart.ID == "" {
-				for _, p := range plan.AfterDisk.Partitions {
-					if p.OSRole == model.RoleWindowsOther {
-						winPart = p
-						break
+			volRoot := ""
+			for _, start := range stagingStartCandidates(meta, plan) {
+				for _, p := range matched.Partitions {
+					if volRoot != "" || p.StartLBA != start || p.Filesystem != model.FSNTFS {
+						continue
+					}
+					if root, fErr := win32.FindVolumeRootForExtent(diskNum, matched.LogicalSectorSize, p.StartLBA, p.EndLBA); fErr == nil {
+						if _, sErr := os.Stat(filepath.Join(root, "Windows")); sErr == nil {
+							volRoot = root
+						}
 					}
 				}
 			}
-			if winPart.ID == "" {
-				return fmt.Errorf("particao do Windows nao encontrada em AfterDisk")
-			}
-			volRoot, err := win32.FindVolumeRootForExtent(diskNum, sec, winPart.StartLBA, winPart.EndLBA)
-			if err != nil {
-				return err
+			if volRoot == "" {
+				return fmt.Errorf("particao do Windows nao encontrada para gravar o resultado")
 			}
 			relDir := DefaultStagingRelDir
 			if meta != nil && meta.StagingRelDir != "" {

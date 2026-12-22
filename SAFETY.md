@@ -72,6 +72,10 @@ Sempre que uma execução for iniciada com `apply`, um arquivo `.journal.json` �
 - O backup binário dos setores iniciais (`primary_backup`: LBA 0..33) e finais (`backup_data`: últimos 33 setores, backup GPT);
 - O último checkpoint (`current_step_index`, `step_phase`, `copied_bytes`).
 
+Ao lado do journal ficam arquivos `.redo0`, `.redo1` e `.boot` enquanto uma partição está sendo movida por cima de si mesma. Eles são necessários para retomar sem corromper dados: não os apague nem os separe do journal.
+
+Pela interface não é preciso nada disso: ao abrir o programa depois de uma interrupção, aparece o aviso **"Uma movimentação ficou pela metade"** com o botão **Continuar movimentação**. Até lá a partição fica inacessível de propósito e o programa não aceita outros planos nesse disco. Não formate a partição, mesmo que o Windows peça.
+
 ### Opção 1: Retomar a operação interrompida (recomendado se o disco estiver saudável)
 
 ```bash
@@ -84,7 +88,7 @@ PartitionManual.exe recover --journal partition-manual-plan-XXXX.journal.json --
 
 ### Opção 2: Restaurar a tabela de partições GPT/MBR original
 
-Use `--restore-backup` se você deseja reverter a tabela GPT/MBR para o estado exato capturado antes do início da operação (atenção: se uma cópia de dados de `OpMove` já tiver deslocado bytes parcialmente no disco, **retomar** pelo journal é preferível a restaurar cegamente a tabela antiga).
+Use `--restore-backup` se você deseja reverter a tabela GPT/MBR para o estado exato capturado antes do início da operação (o programa recusa `--restore-backup` quando uma partição ficou movida pela metade, porque nesse caso só **retomar** pelo journal recupera os dados).
 
 ```bash
 partition-manual recover --journal caminho.journal.json --image disco.img --restore-backup
@@ -94,7 +98,7 @@ partition-manual recover --journal caminho.journal.json --image disco.img --rest
 
 - **Boot único (`bcdedit /bootsequence`):** A entrada padrão do Windows **nunca** é modificada. Se o computador perder energia ou reiniciar abruptamente, ele volta diretamente para o Windows normal (sem loop de boot).
 - **Bloqueio por BitLocker (fail-closed):** O agendamento é bloqueado se o volume de staging (`C:`) ou qualquer partição afetada pelo plano estiver criptografada com BitLocker / Criptografia de dispositivo e o Windows não confirmar que a proteção está desligada ou suspensa. A partição conta como criptografada pela assinatura `-FVE-FS-` lida direto do disco (`IsEncrypted`), mesmo que o Windows a mostre como NTFS por estar destrancada. O status é consultado via `Win32_EncryptableVolume` (também cobre a Criptografia de dispositivo do Windows Home), com `Get-BitLockerVolume` como alternativa; se a consulta falhar ou a partição não tiver letra, o agendamento fica bloqueado. Suspenda a proteção antes de agendar (`Suspend-BitLocker -MountPoint C: -RebootCount 0` ou `manage-bde -protectors -disable C: -RebootCount 0`), tenha a chave de recuperação anotada e reative depois com `Resume-BitLocker -MountPoint C:`.
-- **Energia e reinício:** Faça backup antes. Uma queda de energia enquanto a partição do Windows está sendo movida no Modo Pré-OS pode deixar o Windows sem iniciar (o journal fica no disco, mas a retomada exige mídia de recuperação). Mantenha o notebook na tomada. Depois de agendar, use **Reiniciar** (botão "Reiniciar agora" ou Iniciar → Reiniciar), nunca **Desligar**: com a Inicialização Rápida, o Windows desliga meio hibernado e alterar o disco nesse estado pode corromper arquivos.
+- **Energia e reinício:** Faça backup antes. Uma queda de energia enquanto a partição do Windows está sendo movida no Modo Pré-OS pode deixar o Windows sem iniciar: o journal e os registros de retomada ficam na pasta `PartitionManual-Journal` de uma partição que não foi mexida, e a retomada exige iniciar por um pendrive WinPE e rodar `PartitionManual.exe recover --journal X:\PartitionManual-Journal\<plano>.journal.json --disk N --allow-offline`. Se ocorrer um erro (sem queda de energia), o Modo Pré-OS não reinicia: ele continua tentando terminar a movimentação. Mantenha o notebook na tomada. Depois de agendar, use **Reiniciar** (botão "Reiniciar agora" ou Iniciar → Reiniciar), nunca **Desligar**: com a Inicialização Rápida, o Windows desliga meio hibernado e alterar o disco nesse estado pode corromper arquivos.
 - **Identificação por identidade imutável:** No WinPE os números de disco e letras de unidade mudam; o executor localiza o disco apenas por `TableType` + `SizeBytes` + `LogicalSectorSize` + `DiskGUID`/`MBRSignature`, e resolve volumes por extent LBA exato (com retry PnP).
 - **Liberação de espaço antes da execução:** Assim que o WinPE sobe em RAM (`X:\`), o `PartitionManualPreOS.wim` temporário (~500 MB) é removido antes do shrink/move de `C:`.
 - **Compatibilidade de arquitetura:** A versão 32-bit em Windows 64-bit é bloqueada no agendamento Pré-OS para evitar incompatibilidade com o WinRE 64-bit.

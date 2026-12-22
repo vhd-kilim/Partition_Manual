@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/vhd-kilim/Partition_Manual/internal/model"
+	"github.com/vhd-kilim/Partition_Manual/internal/table"
 )
 
 type mountedVolume struct {
@@ -316,6 +317,14 @@ func enrichPartitionsWithVolumes(diskNumber int, sectorSize uint64, parts []mode
 	if sectorSize == 0 {
 		sectorSize = 512
 	}
+	runningKnown := false
+	for _, v := range vols {
+		runningKnown = runningKnown || v.isActiveOS
+	}
+	activeIDs := make(map[string]bool)
+	if runningKnown {
+		defer func() { table.ConfirmActiveOS(parts, activeIDs) }()
+	}
 	for i := range parts {
 		p := &parts[i]
 		pLen := p.LengthSectors()
@@ -348,9 +357,7 @@ func enrichPartitionsWithVolumes(diskNumber int, sectorSize uint64, parts []mode
 			p.UsedKnown = true
 		}
 		if matched.isActiveOS {
-			p.IsActiveOS = true
-			p.OSRole = model.RoleWindowsActive
-			p.IsSystemCritical = true
+			activeIDs[p.ID] = true
 		}
 		if p.Filesystem == model.FSNTFS && matched.volumeDevicePath != "" {
 			if minSize, err := QueryNTFSMinSizeBytes(matched.volumeDevicePath); err == nil && minSize > 0 {
@@ -360,6 +367,17 @@ func enrichPartitionsWithVolumes(diskNumber int, sectorSize uint64, parts []mode
 			}
 		}
 	}
+}
+
+func findVolumeStartingAt(diskNumber int, pStart uint64, vols []mountedVolume) *mountedVolume {
+	for i := range vols {
+		for _, ext := range vols[i].extents {
+			if start, _, ok := extentRange(ext); ok && int(ext.DiskNumber) == diskNumber && start == pStart {
+				return &vols[i]
+			}
+		}
+	}
+	return nil
 }
 
 func findMatchingVolume(diskNumber int, pStart, pEnd uint64, vols []mountedVolume) *mountedVolume {
@@ -669,8 +687,6 @@ func resolvePartitionVolumeAndDisk(diskNumber int, sectorSize uint64, part model
 		// so WinPE drive-letter shifts and post-move PnP re-enumeration never open the wrong volume.
 		if volRoot, extErr := FindVolumeRootForExtent(diskNumber, sectorSize, part.StartLBA, part.EndLBA); extErr == nil && volRoot != "" {
 			volDevPath = normalizeVolumeDevicePath(volRoot)
-		} else if part.VolumeGUID != "" {
-			volDevPath = normalizeVolumeDevicePath(part.VolumeGUID)
 		}
 	} else {
 		if part.VolumeGUID != "" {
@@ -710,17 +726,12 @@ func FindVolumeRootForExtent(diskNumber int, sectorSize, startLBA, endLBA uint64
 		sectorSize = 512
 	}
 	pStart := startLBA * sectorSize
-	pLen := endLBA - startLBA + 1
-	pBytes := pLen * sectorSize
-	pEnd := pStart + pBytes - 1
-	if math.MaxUint64-pStart < pBytes-1 {
-		pEnd = math.MaxUint64
-	}
 
-	const maxAttempts = 12
+	const maxAttempts = 40
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if vols, err := enumerateMountedVolumes(); err == nil {
-			if v := findMatchingVolume(diskNumber, pStart, pEnd, vols); v != nil && v.volumeGUIDPath != "" {
+			// Only an exact start counts: right after a move, a stale neighbour may still overlap.
+			if v := findVolumeStartingAt(diskNumber, pStart, vols); v != nil && v.volumeGUIDPath != "" {
 				return v.volumeGUIDPath, nil
 			}
 		}
@@ -850,7 +861,7 @@ func shrinkFilesystem(diskNumber int, sectorSize uint64, part model.Partition, n
 			return fmt.Errorf("novo tamanho NTFS inválido (%d bytes)", newSizeBytes)
 		}
 
-		// Phase 1: prepare shrink and relocate clusters past target sector count.
+		// Phase 1: reserve everything past the target (fails if clusters are in use there; files are not relocated).
 		prepareIn := encodeShrinkInfo(ShrinkPrepare, 0, int64(newSectors))
 		if _, err := deviceIoControl(handle, FSCTL_SHRINK_VOLUME, prepareIn[:], nil); err != nil {
 			return fmt.Errorf("FSCTL_SHRINK_VOLUME (Prepare) falhou em %s: %w", volPath, err)
@@ -918,7 +929,7 @@ func extendFilesystem(diskNumber int, sectorSize uint64, part model.Partition, n
 		}
 		return nil
 
-	case model.FSExt2, model.FSExt3, model.FSExt4, model.FSLinuxSwap, model.FSUnknown, model.FSUnallocated:
+	case model.FSExt2, model.FSExt3, model.FSExt4, model.FSBtrfs, model.FSXFS, model.FSLinuxSwap, model.FSUnknown, model.FSUnallocated:
 		// Só a entrada da tabela cresce. Um ext4 menor que a partição é
 		// perfeitamente válido; o Linux ocupa o espaço novo depois com
 		// "sudo resize2fs /dev/<partição>" (crescimento online, sem WSL2).

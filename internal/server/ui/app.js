@@ -281,6 +281,14 @@
       errEl.classList.add('hidden');
     }
 
+    const rec = (st.recoveries || [])[0];
+    if (rec) {
+      const recDisk = state.disks.find((d) => d.id === rec.disk_id);
+      el('recovery-text').textContent =
+        `A partição ${rec.partition} (${(recDisk && recDisk.model) || rec.disk_id}) parou em ${rec.percent.toFixed(0)}% e fica inacessível até a movimentação terminar. Não formate, mesmo que o Windows peça. Clique em "Continuar movimentação" para terminar de onde parou.`;
+    }
+    el('recovery-banner').classList.toggle('hidden', !rec || state.busy);
+
     const hasDisks = state.disks.length > 0;
     el('workspace').classList.toggle('hidden', !hasDisks && state.mode !== 'physical');
 
@@ -383,7 +391,9 @@
 
     const segs = buildSegments(disk);
     if (!segs.length) {
-      container.appendChild(makeEl('div', 'empty-cell', 'Nenhuma partição encontrada.'));
+      container.appendChild(makeEl('div', 'empty-cell', disk.layout_error
+        ? `Não foi possível ler as partições deste disco: ${disk.layout_error}`
+        : 'Nenhuma partição encontrada.'));
       return;
     }
 
@@ -1340,15 +1350,19 @@
   }
 
   async function refreshStatusAndDisks() {
-    const [status, disksResp, preosResp] = await Promise.all([
+    // The Pre-OS check runs slow Windows tools, so it must not hold back the disk list.
+    apiFetch('/api/preos/status').then((resp) => {
+      state.preosStatus = resp;
+      renderPreOSBanners();
+      if (state.currentPlan && !state.busy) renderPlan(state.currentPlan);
+    }).catch(() => { /* optional */ });
+    const [status, disksResp] = await Promise.all([
       apiFetch('/api/status'),
       apiFetch('/api/disks'),
-      apiFetch('/api/preos/status').catch(() => null),
     ]);
     state.status = status;
     state.mode = disksResp.mode || status.mode;
     state.disks = Array.isArray(disksResp.disks) ? disksResp.disks : [];
-    state.preosStatus = preosResp;
     if (!state.disks.some((d) => d.id === state.activeDiskId)) {
       state.activeDiskId = disksResp.active_disk_id || (state.disks[0] && state.disks[0].id) || '';
     }
@@ -1534,6 +1548,33 @@
     }
   }
 
+  async function submitRecover() {
+    const rec = ((state.status && state.status.recoveries) || [])[0];
+    if (!rec || state.busy) return;
+    state.busy = true;
+    state.modalAction = 'recover';
+    el('btn-apply').disabled = true;
+    el('btn-schedule-preos').disabled = true;
+    el('recovery-banner').classList.add('hidden');
+    el('progress-panel').className = 'progress-panel';
+    el('progress-title').textContent = 'Continuando a movimentação...';
+    el('progress-message').textContent = 'Não desligue o computador.';
+    el('progress-stats').textContent = '';
+    try {
+      const resp = await apiFetch('/api/recover', {
+        method: 'POST',
+        body: JSON.stringify({ plan_id: rec.plan_id }),
+      });
+      streamJobEvents(resp.job_id);
+    } catch (err) {
+      state.busy = false;
+      el('progress-panel').className = 'progress-panel error';
+      el('progress-title').textContent = 'Não foi possível continuar';
+      el('progress-message').textContent = err.message || 'Erro desconhecido';
+      updateHeader();
+    }
+  }
+
   function streamJobEvents(jobId) {
     if (state.eventSource) {
       state.eventSource.close();
@@ -1581,8 +1622,11 @@
           await refreshStatusAndDisks();
           state.currentPlan = null;
           renderAll(true, false);
+          const halfMoved = ((state.status && state.status.recoveries) || []).length > 0;
           renderPlanIdle(data.error
-            ? 'A execução parou com erro. O mapa acima mostra o disco como ele está agora; ajuste os controles para gerar um novo plano.'
+            ? halfMoved
+              ? 'A movimentação parou pela metade. Clique em "Continuar movimentação" no aviso acima antes de qualquer outra coisa.'
+              : 'A execução parou com erro. O mapa acima mostra o disco como ele está agora; ajuste os controles para gerar um novo plano.'
             : (state.modalAction === 'preos'
               ? 'Modo Pré-OS agendado! Clique em "Reiniciar Agora" no aviso acima quando estiver pronto.'
               : 'Alterações aplicadas com sucesso. Ajuste os controles acima para planejar uma nova operação.'));
@@ -1616,6 +1660,8 @@
         showToast(err.message || 'Não foi possível reabrir como administrador.', 'error');
       }
     });
+
+    el('btn-recover').addEventListener('click', () => void submitRecover());
 
     el('btn-preos-reboot').addEventListener('click', async () => {
       const btn = el('btn-preos-reboot');

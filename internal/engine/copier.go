@@ -31,6 +31,18 @@ func OverlapSafeCopy(
 	onCheckpoint func(copied uint64) error,
 	onProgress func(copied, total uint64),
 ) error {
+	return overlapSafeCopy(dev, srcOffset, dstOffset, length, chunkSize, resumeCopied, nil, onCheckpoint, onProgress)
+}
+
+// overlapSafeCopy is OverlapSafeCopy with a hook that runs after each chunk is read
+// and before it is written; done is how much of the move precedes that chunk.
+func overlapSafeCopy(
+	dev BlockDevice,
+	srcOffset, dstOffset, length, chunkSize, resumeCopied uint64,
+	beforeWrite func(done uint64, chunk []byte) error,
+	onCheckpoint func(copied uint64) error,
+	onProgress func(copied, total uint64),
+) error {
 	if dev == nil {
 		return errors.New("copier: nil block device")
 	}
@@ -104,6 +116,11 @@ func OverlapSafeCopy(
 			if err := readFullAt(dev, buf[:step], int64(readOff)); err != nil {
 				return fmt.Errorf("copier: read backward at offset %d (%d bytes): %w", readOff, step, err)
 			}
+			if beforeWrite != nil {
+				if err := beforeWrite(length-remaining, buf[:step]); err != nil {
+					return err
+				}
+			}
 			if err := writeFullAt(dev, buf[:step], int64(writeOff)); err != nil {
 				return fmt.Errorf("copier: write backward at offset %d (%d bytes): %w", writeOff, step, err)
 			}
@@ -131,6 +148,11 @@ func OverlapSafeCopy(
 		writeOff := dstOffset + copied
 		if err := readFullAt(dev, buf[:step], int64(readOff)); err != nil {
 			return fmt.Errorf("copier: read forward at offset %d (%d bytes): %w", readOff, step, err)
+		}
+		if beforeWrite != nil {
+			if err := beforeWrite(copied, buf[:step]); err != nil {
+				return err
+			}
 		}
 		if err := writeFullAt(dev, buf[:step], int64(writeOff)); err != nil {
 			return fmt.Errorf("copier: write forward at offset %d (%d bytes): %w", writeOff, step, err)

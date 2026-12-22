@@ -27,7 +27,9 @@ type ExecOptions struct {
 	CheckpointEveryBytes  uint64
 	AllowOfflineExecution bool
 	SkipTrim              bool
-	OnProgress            func(model.ProgressEvent)
+	// StopAfterCurrentStep ends the run once the step in progress is committed.
+	StopAfterCurrentStep bool
+	OnProgress           func(model.ProgressEvent)
 	// TestFaultAfterBytes, when > 0, forces an ErrInjectedCrash checkpoint
 	// once cumulative copied bytes in an OpMove step reach this threshold.
 	TestFaultAfterBytes uint64
@@ -42,6 +44,7 @@ type ExecResult struct {
 	TrimmedRanges  []model.Gap `json:"trimmed_ranges,omitempty"`
 	JournalPath    string      `json:"journal_path,omitempty"`
 	Completed      bool        `json:"completed"`
+	Warnings       []string    `json:"warnings,omitempty"`
 }
 
 type tableState struct {
@@ -142,6 +145,7 @@ func ExecutePlan(ctx context.Context, dev BlockDevice, plan *model.Plan, opts Ex
 	if err := CaptureTableBackup(dev, j); err != nil {
 		return nil, err
 	}
+	removeRedoFiles(opts.JournalPath)
 	if err := maybeSaveJournal(opts.JournalPath, j); err != nil {
 		return nil, err
 	}
@@ -331,7 +335,7 @@ func ResumeFromJournal(ctx context.Context, dev BlockDevice, journalPath string,
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyDeviceIdentity(dev, ts, j.Plan.BeforeDisk); err != nil {
+	if err := syncJournalWithTable(dev, ts, j); err != nil {
 		return nil, err
 	}
 
@@ -526,8 +530,40 @@ func runPlan(ctx context.Context, dev BlockDevice, ts *tableState, j *Journal, o
 				}
 			}
 
+			// A journaled self-overlapping move is a point of no return: once it starts
+			// it runs to the end (cancellation is honored between steps) and any
+			// failure leaves enough on disk to resume it exactly.
+			selfOverlaps := moveSelfOverlaps(op)
+			protected := selfOverlaps && opts.JournalPath != ""
+			recID := redoID(j, i)
+
 			if j.StepPhase == PhasePending || j.StepPhase == PhaseCopying {
 				resumeAt := j.CopiedBytes
+				redoSlot := 0
+				blankSource := false
+				if protected {
+					if _, sec, ok := readRedoRecord(bootRecordPath(opts.JournalPath), recID); ok {
+						j.BootSector = sec
+					} else if j.StepPhase == PhasePending {
+						sec := make([]byte, sectorSize)
+						err := readFullAt(dev, sec, int64(srcOff))
+						if err == nil {
+							err = writeRedoRecord(bootRecordPath(opts.JournalPath), recID, 0, sec)
+						}
+						if err != nil {
+							_ = releaseLock()
+							return failAndSave(i, op, fmt.Errorf("executor: save boot sector of %q: %w", op.PartitionID, err))
+						}
+						j.BootSector = sec
+						blankSource = true
+					}
+					resumeAt, redoSlot, err = replayRedo(dev, opts.JournalPath, recID, srcOff, dstOff, copyLen, resumeAt)
+					if err != nil {
+						_ = releaseLock()
+						return failAndSave(i, op, err)
+					}
+					j.CopiedBytes = resumeAt
+				}
 				j.StepPhase = PhaseCopying
 				j.LastError = ""
 				if err := maybeSaveJournal(opts.JournalPath, j); err != nil {
@@ -535,22 +571,55 @@ func runPlan(ctx context.Context, dev BlockDevice, ts *tableState, j *Journal, o
 					return nil, err
 				}
 
+				if blankSource {
+					if err := writeFullAt(dev, make([]byte, sectorSize), int64(srcOff)); err != nil {
+						// Nothing was moved yet: put the sector back and stay in the old state.
+						_ = writeFullAt(dev, j.BootSector, int64(srcOff))
+						removeRedoFiles(opts.JournalPath)
+						j.BootSector = nil
+						j.StepPhase = PhasePending
+						_ = releaseLock()
+						return failAndSave(i, op, fmt.Errorf("executor: write to source of %q: %w", op.PartitionID, err))
+					}
+					if err := dev.Sync(); err != nil {
+						_ = releaseLock()
+						return failAndSave(i, op, fmt.Errorf("executor: sync before move: %w", err))
+					}
+				}
+
+				shift := max(srcOff, dstOff) - min(srcOff, dstOff)
+				useRedo := protected && shift < redoWindowFactor*(opts.CheckpointEveryBytes+opts.ChunkSize)
+				var beforeWrite func(uint64, []byte) error
+				if useRedo {
+					beforeWrite = func(done uint64, chunk []byte) error {
+						if err := writeRedoRecord(redoSlotPath(opts.JournalPath, redoSlot), recID, done, chunk); err != nil {
+							return err
+						}
+						redoSlot = (redoSlot + 1) % redoSlots
+						return nil
+					}
+				}
+
 				lastCheckpointed := resumeAt
 				lastReported := resumeAt
-				copyErr := OverlapSafeCopy(
+				copyErr := overlapSafeCopy(
 					dev,
 					srcOff,
 					dstOff,
 					copyLen,
 					opts.ChunkSize,
 					resumeAt,
+					beforeWrite,
 					func(copied uint64) error {
 						sessionBytesCopied += copied - lastReported
 						lastReported = copied
 
 						shouldFault := opts.TestFaultAfterBytes > 0 && copied >= opts.TestFaultAfterBytes
 						ctxErr := ctx.Err()
-						shouldCheckpoint := shouldFault || ctxErr != nil || copied == copyLen || (copied-lastCheckpointed) >= opts.CheckpointEveryBytes
+						if selfOverlaps {
+							ctxErr = nil
+						}
+						shouldCheckpoint := useRedo || shouldFault || ctxErr != nil || copied == copyLen || (copied-lastCheckpointed) >= opts.CheckpointEveryBytes
 						if shouldCheckpoint {
 							if err := dev.Sync(); err != nil {
 								return fmt.Errorf("executor: sync at copy checkpoint %d: %w", copied, err)
@@ -604,6 +673,17 @@ func runPlan(ctx context.Context, dev BlockDevice, ts *tableState, j *Journal, o
 			}
 
 			if j.StepPhase == PhaseCopied {
+				if protected && len(j.BootSector) == 0 {
+					if _, sec, ok := readRedoRecord(bootRecordPath(opts.JournalPath), recID); ok {
+						j.BootSector = sec
+					}
+				}
+				if len(j.BootSector) > 0 {
+					if err := writeFullAt(dev, j.BootSector, int64(dstOff)); err != nil {
+						_ = releaseLock()
+						return failAndSave(i, op, fmt.Errorf("executor: restore boot sector of %q: %w", op.PartitionID, err))
+					}
+				}
 				if _, err := UpdateNTFSHiddenSectors(dev, dstOff, sectorSize, op.NewStartLBA); err != nil {
 					_ = releaseLock()
 					return failAndSave(i, op, fmt.Errorf("executor: update NTFS HiddenSectors for %q: %w", op.PartitionID, err))
@@ -700,8 +780,18 @@ func runPlan(ctx context.Context, dev BlockDevice, ts *tableState, j *Journal, o
 		j.StepPhase = PhasePending
 		j.CopiedBytes = 0
 		j.LastError = ""
+		j.BootSector = nil
 		if err := maybeSaveJournal(opts.JournalPath, j); err != nil {
 			return nil, err
+		}
+		if opts.StopAfterCurrentStep && i+1 < totalSteps {
+			return &ExecResult{
+				JobID:          j.PlanID,
+				PlanHash:       j.PlanHash,
+				StepsCompleted: i + 1,
+				BytesCopied:    sessionBytesCopied,
+				JournalPath:    opts.JournalPath,
+			}, nil
 		}
 	}
 
@@ -712,22 +802,23 @@ func runPlan(ctx context.Context, dev BlockDevice, ts *tableState, j *Journal, o
 		trimCandidates = deferredTrims
 	}
 
+	// TRIM is only an optimization: every partition is already in place, so a drive
+	// that rejects it must not turn a finished plan into a failure.
 	var trimmed []model.Gap
+	var trimWarnings []string
 	if vc != nil && !opts.SkipTrim && len(trimCandidates) > 0 {
 		totalSectors := dev.SizeBytes() / sectorSize
 		firstUsable, lastUsable := usableBounds(j.Plan, totalSectors)
 		for _, g := range trimCandidates {
 			if err := validateTrimGap(g, firstUsable, lastUsable, currentParts); err != nil {
-				j.LastError = err.Error()
-				_ = maybeSaveJournal(opts.JournalPath, j)
-				return nil, err
+				trimWarnings = append(trimWarnings, err.Error())
+				continue
 			}
 			startByte := g.StartLBA * sectorSize
 			lengthBytes := (g.EndLBA - g.StartLBA + 1) * sectorSize
 			if err := vc.TrimRange(startByte, lengthBytes); err != nil {
-				j.LastError = err.Error()
-				_ = maybeSaveJournal(opts.JournalPath, j)
-				return nil, fmt.Errorf("executor: TRIM range [%d..%d]: %w", g.StartLBA, g.EndLBA, err)
+				trimWarnings = append(trimWarnings, fmt.Sprintf("TRIM [%d..%d]: %v", g.StartLBA, g.EndLBA, err))
+				continue
 			}
 			trimmed = append(trimmed, model.Gap{
 				StartLBA:  g.StartLBA,
@@ -744,6 +835,7 @@ func runPlan(ctx context.Context, dev BlockDevice, ts *tableState, j *Journal, o
 	if err := maybeSaveJournal(opts.JournalPath, j); err != nil {
 		return nil, err
 	}
+	removeRedoFiles(opts.JournalPath)
 
 	if opts.OnProgress != nil {
 		opts.OnProgress(model.ProgressEvent{
@@ -768,6 +860,7 @@ func runPlan(ctx context.Context, dev BlockDevice, ts *tableState, j *Journal, o
 		TrimmedRanges:  trimmed,
 		JournalPath:    opts.JournalPath,
 		Completed:      true,
+		Warnings:       trimWarnings,
 	}, nil
 }
 

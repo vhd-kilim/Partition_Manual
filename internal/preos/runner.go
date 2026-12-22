@@ -27,6 +27,8 @@ type RunnerDeps struct {
 	WriteResultToWindows     func(meta *Meta, plan model.Plan, res *RunResult, logf func(string)) error
 	Reboot                   func(logf func(string)) error
 	WaitForAbort             func(ctx context.Context, seconds int, in io.Reader, out io.Writer) bool
+	// WaitRetry pauses before trying again to finish a half-done move; false gives up.
+	WaitRetry func(attempt int) bool
 }
 
 // Run executes a verified Pre-OS plan (either inside WinPE RAM-disk or against opts.ImagePath for testing).
@@ -67,12 +69,22 @@ func Run(ctx context.Context, opts RunOptions, deps *RunnerDeps) (*RunResult, er
 			res.Success = true
 			logf("CONCLUIDO: todas as etapas foram executadas com seguranca.")
 		}
+		if meta == nil && opts.MetaPath != "" {
+			// The run failed before validating the metadata: still remove the boot entries.
+			var loaded Meta
+			if raw, rErr := os.ReadFile(opts.MetaPath); rErr == nil && json.Unmarshal(raw, &loaded) == nil {
+				meta = &loaded
+			}
+		}
 		if meta != nil && deps.CleanupBCD != nil {
 			if cleanErr := deps.CleanupBCD(meta, logf); cleanErr != nil {
 				logf("aviso: limpeza temporaria do BCD: " + cleanErr.Error())
 			}
 		}
-		if plan != nil && deps.WriteResultToWindows != nil && opts.ImagePath == "" {
+		if plan == nil {
+			plan = &model.Plan{}
+		}
+		if deps.WriteResultToWindows != nil && opts.ImagePath == "" {
 			if wErr := deps.WriteResultToWindows(meta, *plan, res, logf); wErr != nil {
 				logf("aviso: falha ao gravar result.json no Windows: " + wErr.Error())
 			}
@@ -178,13 +190,20 @@ func Run(ctx context.Context, opts RunOptions, deps *RunnerDeps) (*RunResult, er
 
 	// 5. Choose persistent journal directory if a stationary partition is available.
 	journalPath := filepath.Join(filepath.Dir(opts.PlanPath), plan.PlanID+".journal.json")
+	persistent := false
 	if deps.FindStationaryJournalDir != nil {
 		if dir, ok := deps.FindStationaryJournalDir(plan, targetDisk); ok && dir != "" {
-			if mkErr := os.MkdirAll(dir, 0o700); mkErr == nil {
+			if dirErr := journalDirUsable(dir); dirErr == nil {
 				journalPath = filepath.Join(dir, plan.PlanID+".journal.json")
+				persistent = true
 				logf("Journal persistente: " + journalPath)
+			} else {
+				logf("aviso: " + dirErr.Error())
 			}
 		}
+	}
+	if !persistent && opts.ImagePath == "" {
+		logf("ATENCAO: nenhuma particao parada disponivel para o journal; se faltar energia agora NAO sera possivel retomar. Nao desligue.")
 	}
 
 	// 6. Execute or resume plan with AllowOfflineExecution=true.
@@ -205,20 +224,54 @@ func Run(ctx context.Context, opts RunOptions, deps *RunnerDeps) (*RunResult, er
 		},
 	}
 
+	// Past this point Ctrl+C must not interrupt anything: a half-moved partition is unusable.
+	runCtx := context.WithoutCancel(ctx)
 	var execRes *engine.ExecResult
 	if existingJ, loadErr := engine.LoadJournal(journalPath); loadErr == nil && !existingJ.Completed &&
 		strings.EqualFold(existingJ.PlanHash, plan.PlanHash) {
 		logf("Retomando execucao a partir do checkpoint do journal...")
-		execRes, err = engine.ResumeFromJournal(ctx, dev, journalPath, execOpts)
+		execRes, err = engine.ResumeFromJournal(runCtx, dev, journalPath, execOpts)
 	} else {
-		execRes, err = engine.ExecutePlan(ctx, dev, &plan, execOpts)
+		execRes, err = engine.ExecutePlan(runCtx, dev, &plan, execOpts)
+	}
+	// Rebooting with a partition moved half-way would leave it (often Windows itself)
+	// unusable, so keep finishing the move from the journal instead.
+	waitRetry := deps.WaitRetry
+	if waitRetry == nil {
+		waitRetry = func(attempt int) bool {
+			time.Sleep(time.Duration(min(attempt*5, 30)) * time.Second)
+			return true
+		}
+	}
+	for attempt := 1; err != nil; attempt++ {
+		j, loadErr := engine.LoadJournal(journalPath)
+		if loadErr != nil || !engine.NeedsRecovery(j) {
+			break
+		}
+		logf("ERRO durante a movimentacao: " + err.Error())
+		logf(fmt.Sprintf("NAO DESLIGUE O COMPUTADOR: a particao esta movida pela metade. Tentando continuar (tentativa %d)...", attempt))
+		if !waitRetry(attempt) {
+			break
+		}
+		execRes, err = engine.ResumeFromJournal(runCtx, dev, journalPath, execOpts)
 	}
 	_ = dev.Close()
 	if err != nil {
+		// Windows may already be at its new place even though a later step failed.
+		if deps.RepairBoot != nil {
+			notes, repairErr := deps.RepairBoot(plan, targetDisk, logf)
+			res.BootRepairNotes = append(res.BootRepairNotes, notes...)
+			if repairErr != nil {
+				logf("aviso: reparo de boot: " + repairErr.Error())
+			}
+		}
 		return finish(fmt.Errorf("falha na execucao do plano: %w", err), meta, &plan)
 	}
 	res.StepsCompleted = execRes.StepsCompleted
 	res.BytesCopied = execRes.BytesCopied
+	for _, w := range execRes.Warnings {
+		logf("aviso: " + w)
+	}
 
 	// 7. Conditional boot repair (MBR Windows move or UEFI EFI move).
 	if deps.RepairBoot != nil {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/vhd-kilim/Partition_Manual/internal/model"
+	"github.com/vhd-kilim/Partition_Manual/internal/table"
 )
 
 type solveOptions struct {
@@ -82,6 +83,21 @@ func needsFSResize(p model.Partition) bool {
 	return p.Filesystem != model.FSUnallocated && p.Filesystem != model.FSUnknown
 }
 
+// checkResizeSupported refuses, before anything is moved, resizes the engine cannot do.
+func checkResizeSupported(p model.Partition, op model.OperationType) error {
+	switch p.Filesystem {
+	case model.FSBitLocker:
+		return fmt.Errorf("a partição %s está bloqueada pelo BitLocker e não pode mudar de tamanho; desbloqueie-a no Windows e tente de novo", p.DisplayName())
+	case model.FSFAT32, model.FSExFAT, model.FSReFS:
+		return fmt.Errorf("a partição %s usa %s, e este programa não sabe mudar o tamanho desse formato (só NTFS e, para aumentar, Linux)", p.DisplayName(), strings.ToUpper(string(p.Filesystem)))
+	case model.FSBtrfs, model.FSXFS:
+		if op == model.OpShrink {
+			return fmt.Errorf("a partição Linux %s (%s) não pode ser reduzida a partir do Windows; reduza-a pelo próprio Linux e depois use o espaço livre aqui", p.DisplayName(), p.Filesystem)
+		}
+	}
+	return nil
+}
+
 func fsResizeMethod(p model.Partition, disk model.Disk) string {
 	switch p.Filesystem {
 	case model.FSNTFS:
@@ -114,6 +130,9 @@ func fsResizeMethod(p model.Partition, disk model.Disk) string {
 
 func validateBasicDisk(disk model.Disk) (model.Disk, []model.Partition, error) {
 	cloned := disk.Clone()
+	if kind := table.ManagedDiskKind(cloned); kind != "" {
+		return cloned, nil, fmt.Errorf("este disco é gerenciado por %s e não pode ser alterado por este programa sem risco de perder os volumes", kind)
+	}
 	logSize := diskSectorSize(cloned)
 	cloned.LogicalSectorSize = logSize
 	if cloned.LastUsableLBA < cloned.FirstUsableLBA {
@@ -701,7 +720,7 @@ func finalizePlan(
 	var totalBytesToCopy uint64
 	movedIDs := make(map[string]bool)
 	resizedIDs := make(map[string]bool)
-	var winREMoved, efiMoved, activeOSMoved, linuxMoved, unknownUsedShrunk, bitlockerTouched, xfsShrunk bool
+	var winREMoved, efiMoved, activeOSMoved, linuxMoved, unknownUsedShrunk, bitlockerTouched bool
 	var extShrunk, extGrown []string
 	bootloaderNotes := make([]string, 0)
 
@@ -732,7 +751,13 @@ func finalizePlan(
 				bitlockerTouched = true
 			}
 		case model.OpShrink, model.OpExtend:
+			if err := checkResizeSupported(p, op.Type); err != nil {
+				return nil, err
+			}
 			resizedIDs[p.ID] = true
+			if op.Type == model.OpExtend && (p.Filesystem == model.FSBtrfs || p.Filesystem == model.FSXFS) {
+				bootloaderNotes = append(bootloaderNotes, fmt.Sprintf("A partição Linux %s cresce só na tabela de partições. Depois de aplicar, use no Linux \"btrfs filesystem resize max\" (Btrfs) ou \"xfs_growfs\" (XFS) no ponto de montagem para ocupar o espaço novo.", p.DisplayName()))
+			}
 			if isExtFS(p.Filesystem) {
 				if op.Type == model.OpShrink {
 					extShrunk = append(extShrunk, p.DisplayName())
@@ -742,9 +767,6 @@ func finalizePlan(
 			}
 			if op.Type == model.OpShrink && !p.UsedKnown && p.MinSizeBytes == 0 && needsFSResize(p) {
 				unknownUsedShrunk = true
-			}
-			if op.Type == model.OpShrink && p.Filesystem == model.FSXFS {
-				xfsShrunk = true
 			}
 			if p.IsEncrypted && p.Filesystem != model.FSLUKS {
 				bitlockerTouched = true
@@ -774,9 +796,6 @@ func finalizePlan(
 	}
 	if bitlockerTouched {
 		warnings = append(warnings, "Partição protegida por BitLocker será alterada; suspenda a proteção ou tenha a chave de recuperação em mãos antes de aplicar.")
-	}
-	if xfsShrunk {
-		warnings = append(warnings, "Sistemas de arquivos XFS geralmente não suportam redução (shrink) in-place; avalie backup e recriação antes de aplicar.")
 	}
 
 	if len(movedIDs) > 0 {

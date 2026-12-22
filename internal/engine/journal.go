@@ -39,6 +39,9 @@ type Journal struct {
 	CopiedBytes      uint64     `json:"copied_bytes"`
 	Completed        bool       `json:"completed"`
 	LastError        string     `json:"last_error,omitempty"`
+	// BootSector is the first sector of the partition being moved, blanked on disk
+	// at the old location until the move is committed.
+	BootSector []byte `json:"boot_sector,omitempty"`
 }
 
 // SaveJournalAtomic persists j to path by writing path+".tmp", syncing, closing,

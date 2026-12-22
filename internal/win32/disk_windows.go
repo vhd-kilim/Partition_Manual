@@ -378,6 +378,8 @@ func buildDiskModel(dev *PhysicalDiskDevice, vols []mountedVolume) model.Disk {
 
 	if err := table.ReadDiskLayout(dev, &disk); err == nil {
 		enrichPartitionsWithVolumes(dev.diskNumber, disk.LogicalSectorSize, disk.Partitions, vols)
+	} else {
+		disk.LayoutError = err.Error()
 	}
 	return disk
 }

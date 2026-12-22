@@ -390,6 +390,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/plan/move", s.requireToken(false, s.handlePlanMove))
 	mux.HandleFunc("POST /api/plan/verify", s.requireToken(false, s.handlePlanVerify))
 	mux.HandleFunc("POST /api/apply", s.requireToken(false, s.handleApply))
+	mux.HandleFunc("POST /api/recover", s.requireToken(false, s.handleRecover))
 	mux.HandleFunc("GET /api/preos/status", s.requireToken(false, s.handlePreOSStatus))
 	mux.HandleFunc("POST /api/preos/schedule", s.requireToken(false, s.handlePreOSSchedule))
 	mux.HandleFunc("POST /api/preos/cancel", s.requireToken(false, s.handlePreOSCancel))
@@ -553,7 +554,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"image_path":        s.imagePath,
 		"physical_error":    s.physicalError,
 	}
+	busy := s.activeJobID != ""
 	s.mu.RUnlock()
+	resp["recoveries"] = []recovery{}
+	if !busy {
+		resp["recoveries"] = findRecoveries(s.disksSnapshot())
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -633,7 +639,7 @@ func (s *Server) handlePlanTransfer(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Requisição inválida: %v", err))
 		return
 	}
-	disk, err := s.findDisk(req.DiskID)
+	disk, err := s.planDisk(req.DiskID)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -658,7 +664,7 @@ func (s *Server) handlePlanResize(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Requisição inválida: %v", err))
 		return
 	}
-	disk, err := s.findDisk(req.DiskID)
+	disk, err := s.planDisk(req.DiskID)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -683,7 +689,7 @@ func (s *Server) handlePlanCompact(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Requisição inválida: %v", err))
 		return
 	}
-	disk, err := s.findDisk(req.DiskID)
+	disk, err := s.planDisk(req.DiskID)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -708,7 +714,7 @@ func (s *Server) handlePlanMove(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Requisição inválida: %v", err))
 		return
 	}
-	disk, err := s.findDisk(req.DiskID)
+	disk, err := s.planDisk(req.DiskID)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -820,38 +826,78 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.mu.Unlock()
+	if len(findRecoveries([]model.Disk{disk})) > 0 {
+		writeJSONError(w, http.StatusConflict, "Uma movimentação ficou pela metade neste disco. Continue-a antes de aplicar outro plano.")
+		return
+	}
+
+	jobID, err := s.startDiskJob(disk, clonePlan(&plan), engine.ExecOptions{
+		JournalPath:           defaultJournalPath(plan.PlanID),
+		AllowOfflineExecution: req.AllowOffline,
+	}, false)
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"job_id": jobID,
+	})
+}
+
+// startDiskJob runs (or resumes, from opts.JournalPath) plan on disk in the background.
+func (s *Server) startDiskJob(disk model.Disk, plan *model.Plan, opts engine.ExecOptions, resume bool) (string, error) {
+	s.mu.Lock()
+	if s.activeJobID != "" {
+		s.mu.Unlock()
+		return "", errors.New("Já existe uma operação em execução. Aguarde a conclusão.")
+	}
+	mode, imagePath := s.mode, s.imagePath
 	jobID := generateJobID()
 	jobCtx, jobCancel := context.WithCancel(context.Background())
 	job := newJobState(jobID, jobCancel)
 	s.jobs[jobID] = job
 	s.activeJobID = jobID
 	s.activeDiskID = disk.ID
-	planCopy := clonePlan(&plan)
 	s.mu.Unlock()
+
+	run := func(dev engine.BlockDevice, opts engine.ExecOptions) error {
+		defer win32.KeepAwake()()
+		var err error
+		if resume {
+			_, err = engine.ResumeFromJournal(jobCtx, dev, opts.JournalPath, opts)
+		} else {
+			_, err = engine.ExecutePlan(jobCtx, dev, plan, opts)
+		}
+		return err
+	}
+	opts.OnProgress = func(ev model.ProgressEvent) {
+		ev.JobID = job.id
+		if !ev.Done {
+			job.publish(ev)
+		}
+	}
 
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer jobCancel()
-		defer func() {
-			s.mu.Lock()
-			if s.activeJobID == jobID {
-				s.activeJobID = ""
-			}
-			s.mu.Unlock()
-		}()
-
-		switch mode {
-		case "physical":
-			s.runPhysicalJob(jobCtx, job, disk, planCopy, req.AllowOffline)
-		case "image":
-			s.runImageJob(jobCtx, job, imagePath, disk, planCopy, req.AllowOffline)
+		// The final event is published only after the job is no longer active, so the
+		// interface already sees the resulting state when it refreshes.
+		var final model.ProgressEvent
+		if mode == "image" {
+			final = s.runImageJob(job, imagePath, disk, plan, opts, run)
+		} else {
+			final = s.runPhysicalJob(job, disk, plan, opts, run)
 		}
+		s.mu.Lock()
+		if s.activeJobID == jobID {
+			s.activeJobID = ""
+		}
+		s.mu.Unlock()
+		job.publish(final)
 	}()
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"job_id": jobID,
-	})
+	return jobID, nil
 }
 
 // runningWindowsMovedBy devolve o nome da partição do Windows em execução se o
@@ -875,7 +921,7 @@ func runningWindowsMovedBy(plan *model.Plan) string {
 	return ""
 }
 
-func (s *Server) runPhysicalJob(ctx context.Context, job *jobState, disk model.Disk, plan *model.Plan, allowOffline bool) {
+func (s *Server) runPhysicalJob(job *jobState, disk model.Disk, plan *model.Plan, opts engine.ExecOptions, run func(engine.BlockDevice, engine.ExecOptions) error) model.ProgressEvent {
 	totalSteps := len(plan.Operations)
 	job.publish(model.ProgressEvent{
 		JobID:      job.id,
@@ -886,29 +932,18 @@ func (s *Server) runPhysicalJob(ctx context.Context, job *jobState, disk model.D
 
 	dev, err := win32.OpenPhysicalDisk(disk.DiskNumber, true)
 	if err != nil {
-		job.publish(model.ProgressEvent{
+		return model.ProgressEvent{
 			JobID:      job.id,
 			TotalSteps: totalSteps,
 			Phase:      "error",
 			Message:    fmt.Sprintf("Falha ao abrir disco físico: %v", err),
 			Error:      err.Error(),
 			Done:       true,
-		})
-		return
+		}
 	}
 	defer func() { _ = dev.Close() }()
 
-	journalPath := defaultJournalPath(plan.PlanID, job.id)
-	_, execErr := engine.ExecutePlan(ctx, dev, plan, engine.ExecOptions{
-		JournalPath:           journalPath,
-		AllowOfflineExecution: allowOffline,
-		OnProgress: func(ev model.ProgressEvent) {
-			ev.JobID = job.id
-			if !ev.Done {
-				job.publish(ev)
-			}
-		},
-	})
+	execErr := run(dev, opts)
 	_ = dev.Close()
 	// Relê os discos (com sucesso ou falha) para a interface mostrar o estado
 	// real atual, e descarta planos gerados sobre o layout antigo.
@@ -920,18 +955,17 @@ func (s *Server) runPhysicalJob(ctx context.Context, job *jobState, disk model.D
 	s.mu.Unlock()
 
 	if execErr != nil {
-		job.publish(model.ProgressEvent{
+		return model.ProgressEvent{
 			JobID:      job.id,
 			TotalSteps: totalSteps,
 			Phase:      "error",
 			Message:    fmt.Sprintf("Falha na execução: %v", execErr),
 			Error:      execErr.Error(),
 			Done:       true,
-		})
-		return
+		}
 	}
 
-	job.publish(model.ProgressEvent{
+	return model.ProgressEvent{
 		JobID:       job.id,
 		StepNumber:  totalSteps,
 		TotalSteps:  totalSteps,
@@ -942,10 +976,10 @@ func (s *Server) runPhysicalJob(ctx context.Context, job *jobState, disk model.D
 		TotalBytes:  plan.TotalBytesToCopy,
 		Message:     "Operação concluída com sucesso no disco físico.",
 		Done:        true,
-	})
+	}
 }
 
-func (s *Server) runImageJob(ctx context.Context, job *jobState, imagePath string, prevDisk model.Disk, plan *model.Plan, allowOffline bool) {
+func (s *Server) runImageJob(job *jobState, imagePath string, prevDisk model.Disk, plan *model.Plan, opts engine.ExecOptions, run func(engine.BlockDevice, engine.ExecOptions) error) model.ProgressEvent {
 	totalSteps := len(plan.Operations)
 	job.publish(model.ProgressEvent{
 		JobID:      job.id,
@@ -956,60 +990,53 @@ func (s *Server) runImageJob(ctx context.Context, job *jobState, imagePath strin
 
 	dev, err := engine.OpenFileDevice(imagePath, prevDisk.LogicalSectorSize, false)
 	if err != nil {
-		job.publish(model.ProgressEvent{
+		return model.ProgressEvent{
 			JobID:      job.id,
 			TotalSteps: totalSteps,
 			Phase:      "error",
 			Message:    fmt.Sprintf("Falha ao abrir imagem: %v", err),
 			Error:      err.Error(),
 			Done:       true,
-		})
-		return
+		}
 	}
 
 	chunkSize := uint64(512 * 1024)
 	if prevDisk.LogicalSectorSize > 0 && chunkSize%prevDisk.LogicalSectorSize != 0 {
 		chunkSize = prevDisk.LogicalSectorSize * 128
 	}
-	journalPath := defaultJournalPath(plan.PlanID, job.id)
-
-	_, execErr := engine.ExecutePlan(ctx, dev, plan, engine.ExecOptions{
-		JournalPath:           journalPath,
-		ChunkSize:             chunkSize,
-		CheckpointEveryBytes:  1024 * 1024,
-		AllowOfflineExecution: allowOffline,
-		OnProgress: func(ev model.ProgressEvent) {
-			ev.JobID = job.id
-			if !ev.Done {
-				job.publish(ev)
-			}
-		},
-	})
+	opts.ChunkSize = chunkSize
+	opts.CheckpointEveryBytes = 1024 * 1024
+	execErr := run(dev, opts)
 	_ = dev.Close()
 	if execErr != nil {
-		job.publish(model.ProgressEvent{
+		// Show (and match interrupted journals against) what is really on the image now.
+		if updated, err := rereadImageWithMetadata(imagePath, prevDisk); err == nil {
+			s.mu.Lock()
+			s.replaceDiskLocked(*updated)
+			s.clearPlansLocked()
+			s.mu.Unlock()
+		}
+		return model.ProgressEvent{
 			JobID:      job.id,
 			TotalSteps: totalSteps,
 			Phase:      "error",
 			Message:    fmt.Sprintf("Falha ao aplicar plano na imagem: %v", execErr),
 			Error:      execErr.Error(),
 			Done:       true,
-		})
-		return
+		}
 	}
 
 	// Re-read the real GPT/MBR layout from disk and preserve logical OS metadata.
 	updated, readErr := rereadImageWithMetadata(imagePath, prevDisk)
 	if readErr != nil {
-		job.publish(model.ProgressEvent{
+		return model.ProgressEvent{
 			JobID:      job.id,
 			TotalSteps: totalSteps,
 			Phase:      "error",
 			Message:    fmt.Sprintf("Plano aplicado, mas falhou ao reler a imagem: %v", readErr),
 			Error:      readErr.Error(),
 			Done:       true,
-		})
-		return
+		}
 	}
 
 	s.mu.Lock()
@@ -1017,7 +1044,7 @@ func (s *Server) runImageJob(ctx context.Context, job *jobState, imagePath strin
 	s.clearPlansLocked()
 	s.mu.Unlock()
 
-	job.publish(model.ProgressEvent{
+	return model.ProgressEvent{
 		JobID:       job.id,
 		StepNumber:  totalSteps,
 		TotalSteps:  totalSteps,
@@ -1028,7 +1055,7 @@ func (s *Server) runImageJob(ctx context.Context, job *jobState, imagePath strin
 		TotalBytes:  plan.TotalBytesToCopy,
 		Message:     "Plano aplicado e tabela de partições relida da imagem .img.",
 		Done:        true,
-	})
+	}
 }
 
 func (s *Server) handleJobEvents(w http.ResponseWriter, r *http.Request) {
@@ -1291,6 +1318,10 @@ func (s *Server) handlePreOSSchedule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePreOSCancel(w http.ResponseWriter, r *http.Request) {
+	if s.Busy() {
+		writeJSONError(w, http.StatusConflict, "Aguarde a conclusão da operação em andamento.")
+		return
+	}
 	if err := preos.Cancel(); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1595,17 +1626,18 @@ func formatBytesPT(b uint64) string {
 	}
 }
 
-func defaultJournalPath(planID, jobID string) string {
+func journalDir() string {
 	base := os.TempDir()
 	if cfg, err := os.UserConfigDir(); err == nil && cfg != "" {
 		base = filepath.Join(cfg, "PartitionManual", "journals")
 	}
+	return base
+}
+
+func defaultJournalPath(planID string) string {
+	base := journalDir()
 	_ = os.MkdirAll(base, 0o700)
-	name := planID
-	if name == "" {
-		name = jobID
-	}
-	return filepath.Join(base, name+".json")
+	return filepath.Join(base, planID+".json")
 }
 
 func cloneDisks(src []model.Disk) []model.Disk {

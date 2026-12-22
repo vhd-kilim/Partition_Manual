@@ -24,7 +24,7 @@ import (
 	"github.com/vhd-kilim/Partition_Manual/internal/win32"
 )
 
-const appVersion = "1.2.1"
+const appVersion = "1.2.2"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -140,7 +140,7 @@ func cmdGUI(args []string) error {
 
 	// Mexer em partições exige administrador. No Windows, pede a elevação UAC
 	// logo ao abrir; se o usuário aceitar, a nova instância elevada assume e
-	// esta encerra. Se recusar, a interface explica e oferece o modo simulação.
+	// esta encerra. Se recusar, a interface explica o que fazer.
 	if strings.TrimSpace(*imagePath) == "" && !*noElevate && win32.WindowsSupported() && !win32.IsAdmin() {
 		if err := win32.RelaunchElevated(); err == nil {
 			fmt.Fprintln(os.Stdout, "Reabrindo o Partition Manual como administrador...")
@@ -183,7 +183,13 @@ func cmdGUI(args []string) error {
 
 	<-exitCtx.Done()
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// A move in progress is finished (or stopped at a safe point) before exiting.
+	limit := 5 * time.Second
+	if srv.Busy() {
+		fmt.Fprintln(os.Stderr, "Terminando a operação em andamento antes de fechar. NÃO feche esta janela nem desligue o computador...")
+		limit = 48 * time.Hour
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("falha ao encerrar servidor: %w", err)
@@ -511,6 +517,9 @@ func cmdRecover(args []string) error {
 	defer func() { _ = dev.Close() }()
 
 	if *restoreBackup {
+		if engine.NeedsRecovery(j) {
+			return errors.New("uma partição está movida pela metade: restaurar a tabela antiga não recupera os dados. Rode o mesmo comando sem --restore-backup para terminar a movimentação")
+		}
 		if err := engine.RestoreTableBackup(dev, j); err != nil {
 			return fmt.Errorf("falha ao restaurar backup GPT/MBR: %w", err)
 		}

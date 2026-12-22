@@ -264,6 +264,23 @@ func CheckReadiness(disks []model.Disk) Readiness {
 		LastResult:     loadLastResult(),
 	}
 
+	// The PC restarted since the scheduling but the run left no result: say so
+	// instead of showing "agendado" forever.
+	if up := win32.Uptime(); r.Pending != nil && up > 0 && win32.IsAdmin() && time.Now().Add(-up).After(r.Pending.ScheduledAt.Add(time.Minute)) {
+		missed := &RunResult{
+			PlanID:      r.Pending.PlanID,
+			PlanHash:    r.Pending.PlanHash,
+			DiskID:      r.Pending.DiskID,
+			GoalSummary: r.Pending.GoalSummary,
+			StartedAt:   r.Pending.ScheduledAt,
+			FinishedAt:  time.Now().UTC(),
+			Error:       "O computador reiniciou, mas o Modo Pré-OS não deixou registro do resultado. Confira o mapa do disco para ver se as alterações foram feitas.",
+		}
+		_ = Cancel()
+		_ = writeJSONFileAtomic(filepath.Join(r.StagingDir, resultFilename), missed)
+		r.Pending, r.LastResult = nil, missed
+	}
+
 	// Best-effort cleanup of orphaned staging WIM if a Pre-OS run already finished.
 	if r.LastResult != nil && r.Pending == nil {
 		wimPath := filepath.Join(r.StagingDir, DefaultWIMFilename)

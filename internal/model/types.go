@@ -134,6 +134,7 @@ type Disk struct {
 	LastUsableLBA      uint64             `json:"last_usable_lba"`
 	Partitions         []Partition        `json:"partitions"`
 	Gaps               []Gap              `json:"gaps"`
+	LayoutError        string             `json:"layout_error,omitempty"`
 	IsReadOnly         bool               `json:"is_read_only"`
 	IsSimulated        bool               `json:"is_simulated"`
 }

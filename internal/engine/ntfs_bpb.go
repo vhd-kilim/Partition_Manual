@@ -42,12 +42,10 @@ func UpdateNTFSHiddenSectors(dev BlockDevice, partStartByte, sectorSize, newStar
 		return false, nil
 	}
 
-	if newStartLBA > math.MaxUint32 {
-		return false, fmt.Errorf("ntfs_bpb: newStartLBA %d exceeds uint32 max for NTFS HiddenSectors", newStartLBA)
-	}
-
 	oldVal := binary.LittleEndian.Uint32(buf[ntfsHiddenSectorsOffset : ntfsHiddenSectorsOffset+4])
-	newVal := uint32(newStartLBA)
+	// The field is 32-bit and only used by BIOS boot code (never beyond 2^32 sectors);
+	// for partitions past that point (GPT > 2 TiB) keep the low 32 bits.
+	newVal := uint32(newStartLBA & math.MaxUint32)
 	if oldVal == newVal {
 		return false, nil
 	}

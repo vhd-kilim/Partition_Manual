@@ -51,6 +51,15 @@ O programa não usa WSL. O `wsl --mount` não consegue anexar o disco onde o pr�
 - **Sem criação automática de mídia Pre-OS (WinPE):**
   - O modo `offline_preos_required` informa claramente a necessidade de execução offline, mas não grava nem altera automaticamente um pendrive WinPE/Linux Live.
 
+## Criar, apagar, formatar, converter, clonar e recuperar
+
+- A partição do Windows em uso e a que inicia o computador (EFI ou a ativa do MBR) nunca podem ser apagadas nem formatadas, nem o disco delas usado como destino de clone.
+- Antes de cada escrita o programa relê a tabela. Se o disco mudou desde que foi mostrado, nada é feito. Volumes com arquivos abertos também interrompem a operação antes de qualquer perda.
+- **Clone de disco:** o destino é apagado. A tabela dele só é gravada no fim, então uma cópia interrompida deixa um disco vazio, e a origem é apenas lida. O clone de um disco com Windows tem os mesmos identificadores do original e por isso termina desligado (offline): desligue o computador, tire o disco antigo e ligue só com o novo. Discos com BitLocker são recusados.
+- **MBR → GPT:** em discos de dados, os arquivos não saem do lugar. No disco do Windows, a placa-mãe precisa passar para UEFI, ou o computador não liga.
+- **Recuperar partição:** só funciona enquanto o começo da partição não foi regravado. A busca não escreve nada.
+- **Ainda não suportado:** apagar partições lógicas (dentro da estendida) e recuperar arquivos soltos.
+
 ## Segurança de TRIM / UNMAP em SSDs
 
 Em SSDs SATA e NVMe:

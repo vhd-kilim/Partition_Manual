@@ -256,17 +256,15 @@ func FormatPartition(diskNumber int, sector uint64, p model.Partition, fs model.
 		return err
 	}
 
-	forms := []string{strings.TrimSuffix(root, `\`), ensureTrailingBackslash(root)}
-	if letter := getVolumeDriveLetter(root); letter != "" {
-		forms = append([]string{letter + `\`}, forms...)
-	}
+	// FormatEx takes a volume name only without its trailing backslash.
+	volume := strings.TrimSuffix(root, `\`)
 	var codes []uint32
 	for attempt := range 4 {
 		if attempt > 0 {
 			time.Sleep(time.Second) // a volume just created may still be settling
 		}
 		done := false
-		if done, codes, err = formatVolume(forms[attempt%len(forms)], name, label, quick, progress); done || err != nil {
+		if done, codes, err = formatVolume(volume, name, label, quick, progress); done || err != nil {
 			return err
 		}
 	}

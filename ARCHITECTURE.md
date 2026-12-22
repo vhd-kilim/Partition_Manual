@@ -57,7 +57,11 @@ flowchart TD
 | `internal/ntfsmove` | Lê a MFT, descobre quem ocupa o final de um volume NTFS e decide para onde cada pedaço vai antes da redução. Independente de plataforma e testado com volumes simulados. |
 | `internal/win32` | Implementação nativa Windows (`//go:build windows`) para enumeração e I/O físico (`\\.\PhysicalDriveN`), detecção de SSD/TRIM/alinhamento/firmware (`GetFirmwareType`), resolução de volumes por extent exato com retry PnP (`FindVolumeRootForExtent`, `FindDiskByIdentity`), lock/dismount, NTFS shrink/extend e elevação UAC (`ShellExecuteW "runas"`). Off-Windows usa `provider_stub.go`. |
 | `internal/server` | Servidor HTTP local em `127.0.0.1` com UI web embutida (`//go:embed ui/*`), armazenamento server-side de planos (`plan_id` + `plan_hash`), endpoints `/api/preos/*`, SSE para progresso em tempo real, endpoint de auditoria (`/api/audit`) e proteção por loopback/Origin/token. |
-| `cmd/partition-manual` | Ponto de entrada CLI (`gui`, `inspect`, `plan`, `verify`, `apply`, `recover`, `preos`, `preos-run`, `version`, `help`), launcher de navegador (`Edge --app` / `Chrome --app` / `rundll32` no Windows; `xdg-open` / `open` off-Windows) e `app.manifest`. |
+| `internal/disktools` | Operações diretas na tabela e no conteúdo, independentes de plataforma: criar/apagar/inicializar, MBR→GPT (o MBR é gravado por último), busca de partições perdidas e clonagem com conferência. Toda escrita confere antes que o disco continua como foi mostrado. |
+| `internal/usage` | Mede pastas e arquivos em paralelo, sem seguir links. |
+| `internal/update` | Procura versões no GitHub, baixa o instalador e confere o SHA-256. |
+| `internal/appwindow` | Janela Win32 com WebView2, sem DLL nem dependência externa. |
+| `cmd/partition-manual` | Ponto de entrada CLI (`gui`, `inspect`, `plan`, `verify`, `apply`, `recover`, `preos`, `preos-run`, `version`, `help`), abertura da janela do programa (ou, sem WebView2, `Edge --app` / `Chrome --app`), ícone e `app.manifest`. |
 
 ## Planejador por Programação Dinâmica ($O(n^2)$)
 

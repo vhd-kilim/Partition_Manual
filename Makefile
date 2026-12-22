@@ -17,9 +17,8 @@ vet:
 
 build-windows:
 	@mkdir -p $(DIST_DIR)
-	GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o $(WINDOWS_BIN) $(PKG)
+	GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o $(WINDOWS_BIN) $(PKG)
 	@echo "Compilado: $(WINDOWS_BIN)"
-	@echo "Nota: opcionalmente embuta cmd/partition-manual/app.manifest via windres/rsrc (.syso) antes do build."
 
 build-linux:
 	@mkdir -p $(DIST_DIR)

@@ -1,6 +1,6 @@
 # Partition Manual
 
-Gerenciador e reorganizador seguro de partições em Go puro (**zero dependências externas**, Go 1.24) com foco em **HDD, SATA SSD e NVMe SSD**, cenários de **dual-boot (Windows + Linux / Windows 10 + Windows 11)**, verificação formal independente e recuperação atômica por journal.
+Gerenciador de partições para Windows 10 e 11: cria, apaga, formata, redimensiona, move, clona, recupera e mostra o que ocupa o disco. Em português e inglês. Feito em Go puro (**zero dependências externas**, Go 1.24), com foco em **HDD, SATA SSD e NVMe SSD**, cenários de **dual-boot (Windows + Linux / Windows 10 + Windows 11)**, verificação formal independente e recuperação atômica por journal.
 
 > **Aviso de segurança:** Alterações diretas em discos físicos (`\\.\PhysicalDriveN`) envolvem risco inerente de perda de dados em caso de falha de energia, hardware defeituoso ou uso incorreto. **Sempre faça backup completo dos dados importantes antes de modificar discos físicos.**
 
@@ -8,30 +8,35 @@ Gerenciador e reorganizador seguro de partições em Go puro (**zero dependênci
 
 Não é necessário instalar Go nem compilar nada para usar no Windows:
 
-1. Acesse a página de [Releases](https://github.com/vhd-kilim/Partition_Manual/releases/latest).
-2. Baixe o pacote pronto:
-   - **`PartitionManual-v1.2.2-windows-amd64.zip`** — recomendado (Windows 10/11 64-bit).
-   - **`PartitionManual-v1.2.2-windows-386.zip`** — sistemas Windows 32-bit.
-3. Extraia o arquivo `.zip` em qualquer pasta.
-4. Dê duplo clique em **`PartitionManual.exe`**. O programa pede permissão de administrador (aviso do Windows/UAC) e abre a interface no navegador já mostrando os discos do computador.
-5. *(Opcional)* Verifique a integridade do download usando `SHA256SUMS.txt`:
+1. Acesse a página de [Releases](https://github.com/vhd-kilim/Partition_Manual/releases).
+2. Baixe **`PartitionManual-Setup-vX.Y.Z.exe`** e dê duplo clique. Ele instala o programa, cria o atalho e serve para Windows de 64 e de 32 bits. O programa avisa quando sai uma versão nova e se atualiza sozinho se você quiser.
+3. Se preferir não instalar, baixe o `.zip` (`windows-amd64` para Windows de 64 bits), extraia e abra `PartitionManual.exe`.
+4. *(Opcional)* Compare o arquivo baixado com o `SHA256SUMS.txt` da mesma versão:
    ```powershell
-   certutil -hashfile PartitionManual-v1.2.2-windows-amd64.zip SHA256
+   certutil -hashfile PartitionManual-Setup-vX.Y.Z.exe SHA256
    ```
+
+As funções novas abaixo existem a partir da **v1.4.0-beta.1**, que é uma versão de teste. O programa ainda não tem assinatura digital, então o Windows pode mostrar o aviso do SmartScreen.
 
 Não é preciso WSL, Linux nem nenhum outro programa instalado: tudo é feito com as APIs nativas do Windows.
 
 ## Principais Recursos
 
+- **Partições:** criar, apagar, formatar (NTFS, exFAT, FAT32), trocar letra e nome, inicializar disco novo e converter MBR em GPT. No disco do Windows, a conversão usa a ferramenta da própria Microsoft (`mbr2gpt`).
+- **Mais espaço no C::** você diz quanto quer e o programa acha de onde tirar.
+- **Clonar disco ou partição:** copia o disco inteiro para outro (por exemplo HD → SSD), mesmo com o Windows ligado, usando as Cópias de Sombra do Windows. Copia só o que está em uso no NTFS, aproveita o espaço extra e confere no final.
+- **O que ocupa o disco:** mapa das pastas e lista dos maiores arquivos.
+- **Recuperar partição apagada:** procura NTFS, FAT32, exFAT e ext2/3/4 nos espaços livres.
+- **Janela própria:** a interface abre numa janela do programa (WebView2), sem navegador nem console.
 - **Reduz até o espaço realmente usado (a partir da v1.3.0-beta.1, nas [versões de teste](https://github.com/vhd-kilim/Partition_Manual/releases)):** antes de cortar uma partição NTFS, o programa leva os arquivos que estão no final para o espaço livre do começo, inclusive no `C:` com o Windows ligado. O Gerenciamento de Disco costuma parar bem antes. Se `pagefile.sys` ou `hiberfil.sys` estiverem no caminho, o plano vai para o Modo Pré-OS.
 - **Modo Pré-OS em RAM (estilo AOMEI — move até o Windows ativo!):** Quando um plano precisa deslocar o início da partição do Windows em uso (`offline_preos_required`) — ou quando arquivos travados impedem o shrink online — o programa prepara uma cópia temporária do **`Winre.wim`**, injeta o executável e o plano verificado (SHA-256) via `DISM`, agenda **uma única reinicialização** (`bcdedit /bootsequence`, sem risco de loop de boot), executa toda a movimentação com o Windows desligado e volta automaticamente ao Windows.
-- **Controle total (4 abas):** Transferir espaço entre SOs, Redimensionar partição, Compactar & Alinhar SSD e **Mover Partição** (posicionar qualquer partição em qualquer ponto do SSD/HD deslocando vizinhas automaticamente).
+- **Redimensionar e mover:** passar espaço entre partições, redimensionar, juntar espaços livres e mover (posicionar qualquer partição em qualquer ponto do SSD/HD deslocando vizinhas automaticamente).
 - **Reorganização inteligente com otimização de TBW (SSD):** Planejador por programação dinâmica ($O(n^2)$) que encontra a alocação válida que **minimiza bytes movidos** (e portanto desgaste de escrita TBW em SATA SSD e NVMe SSD), mantendo partições críticas (como `EFI` e `MSR`) estacionárias sempre que possível.
 - **Alinhamento de 1 MiB e suporte a 4Kn:** Todas as partições movidas ou redimensionadas são alinhadas ao múltiplo ótimo (`1 MiB` e ao menos um setor físico completo), suportando discos **512n, 512e e 4Kn nativos**.
 - **TRIM/UNMAP pós-commit seguro:** Faixas liberadas são agendadas para TRIM (`IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES`) **somente após** o commit da tabela GPT/MBR e validação formal de que não sobrepõem nenhuma partição final nem metadados da tabela.
 - **Verificação formal independente (8 invariantes):** Re-simula cada etapa do plano antes de emitir o `plan_hash` SHA-256 (`NO_OVERLAP`, `IN_BOUNDS`, `COPY_DIRECTION`, `MIN_SIZE`, `SSD_ALIGNMENT`, `EXACT_POST_STATE`, `TRIM_SAFETY`, `ORDER_PRESERVED`).
 - **Execução segura com journal atômico:** Salva backup binário da tabela GPT/MBR primária e secundária antes de qualquer escrita, grava checkpoints atômicos (`.tmp` → `fsync` → `rename`) e permite retomar operações interrompidas ou restaurar a tabela original.
-- **Interface web local embutida + CLI completa:** Servidor loopback em `127.0.0.1` protegido por token aleatório de 32 bytes e checagem de `Origin`, além de subcomandos CLI roteirizáveis para inspeção, planejamento, verificação, aplicação, Pré-OS e recuperação.
+- **Interface local + CLI completa:** Servidor loopback em `127.0.0.1` protegido por token aleatório de 32 bytes e checagem de `Origin`, além de subcomandos CLI roteirizáveis para inspeção, planejamento, verificação, aplicação, Pré-OS e recuperação.
 
 ## Como o programa funciona
 
@@ -74,7 +79,7 @@ make build-linux
 make verify-all
 ```
 
-> No Windows, `cmd/partition-manual/app.manifest` define DPI `PerMonitorV2`, compatibilidade Windows 10/11 e `requestedExecutionLevel="asInvoker"`; ao abrir a interface sem privilégios, o próprio programa pede elevação (UAC) e reabre como administrador. Opcionalmente, ferramentas externas como `rsrc` ou `windres` podem embutir o manifesto em um arquivo `.syso` antes do build.
+> No Windows, `cmd/partition-manual/app.manifest` define DPI `PerMonitorV2`, compatibilidade Windows 10/11 e `requestedExecutionLevel="asInvoker"`; ao abrir a interface sem privilégios, o próprio programa pede elevação (UAC) e reabre como administrador. O manifesto, o ícone e a versão já vão embutidos (`rsrc_windows_*.syso`, gerados por `cmd/partition-manual/res/build.sh`). O instalador é feito com o Inno Setup por `installer/build.ps1`.
 
 ## Uso Rápido pela CLI
 

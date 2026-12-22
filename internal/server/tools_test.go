@@ -126,7 +126,7 @@ func TestToolsOnImage(t *testing.T) {
 
 	// More space for Windows comes from what is free or from a neighbor.
 	win := d.Partitions[2]
-	resp := doAPI(t, http.MethodPost, base+"/api/plan/grow", token, map[string]any{"disk_id": d.ID, "partition_id": win.ID, "amount_bytes": 1 << 40}, nil)
+	resp := doAPI(t, http.MethodPost, base+"/api/plan/grow", token, map[string]any{"disk_id": d.ID, "partition_id": win.ID, "amount_bytes": uint64(1) << 40}, nil)
 	var e struct{ Error string }
 	decodeBody(t, resp, &e)
 	if !strings.Contains(e.Error, "clone para um disco maior") {

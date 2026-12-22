@@ -24,6 +24,9 @@ function Shot($name) {
   $g = [System.Drawing.Graphics]::FromImage($bmp)
   $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
   $bmp.Save("$PWD\shots\$name.png")
+  $m = New-Object System.IO.MemoryStream
+  $bmp.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+  "JPEG:" + [Convert]::ToBase64String($m.ToArray()) | Out-Host
 }
 $consoles = @([W]::Top() | Where-Object { $_ -match '\|(ConsoleWindowClass|CASCADIA_HOSTING_WINDOW_CLASS)\|' }).Count
 

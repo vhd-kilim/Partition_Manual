@@ -180,6 +180,7 @@ func TestUsageAndSettings(t *testing.T) {
 	if got.Language != "en" || !got.CheckUpdates || loadSettings(path).get() != got {
 		t.Errorf("%+v", got)
 	}
+	doAPI(t, http.MethodGet, base+"/api/ping?lang=en", token, nil, nil)
 	if !strings.Contains(srv.BusyReason(), "Wait") {
 		t.Error(srv.BusyReason())
 	}

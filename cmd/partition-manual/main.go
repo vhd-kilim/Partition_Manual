@@ -213,9 +213,8 @@ func cmdGUI(args []string) error {
 // interface opens in a browser window, whose closing is noticed by the page going silent.
 func showInterface(exit context.Context, srv *server.Server, url string) {
 	err := appwindow.Run(appwindow.Options{
-		Title:    appTitle,
-		URL:      url,
-		Language: "pt-BR",
+		Title: appTitle,
+		URL:   url,
 		CanClose: func() string {
 			if exit.Err() == nil && srv.Busy() {
 				return srv.BusyReason()

@@ -473,7 +473,9 @@
 
       const body = makeEl('div', 'map-seg-body');
       const shortName = p.drive_letter ? `${p.label || 'Volume'} (${p.drive_letter})` : (p.label || partDisplayName(p));
-      body.appendChild(makeEl('span', 'map-seg-label', shortName));
+      const label = makeEl('span', 'map-seg-label', shortName);
+      if (p.label || p.gpt_name) label.dataset.raw = '1';
+      body.appendChild(label);
       if (!compact || seg.widthPct > 7) {
         const fsName = FS_LABELS[p.filesystem] || p.filesystem || '';
         const meta = seg.widthPct > 12 && fsName

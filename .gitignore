@@ -5,3 +5,5 @@ build/
 *.journal.json
 *.tmp
 .DS_Store
+installer/Output/
+dist/

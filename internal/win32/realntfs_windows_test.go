@@ -509,3 +509,25 @@ func describeEnd(t *testing.T) {
 		}
 	}
 }
+
+// TestRealFormatEx shows which ways of naming a volume the formatter of Windows takes.
+func TestRealFormatEx(t *testing.T) {
+	n := newVirtualDisk(t, "gpt", 1000, 300)
+	d := findDisk(t, n)
+	p := ntfsPartition(t, d)
+	root, err := FindVolumeRootForExtent(n, d.LogicalSectorSize, p.StartLBA, p.EndLBA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	works := false
+	for _, form := range []string{"T:", `T:\`, strings.TrimSuffix(root, `\`), ensureTrailingBackslash(root)} {
+		for _, fs := range []string{"NTFS", "FAT32", "exFAT"} {
+			ok, codes, err := formatVolume(form, fs, "X", true, nil)
+			t.Logf("%q %s: %v %x %v", form, fs, ok, codes, err)
+			works = works || ok
+		}
+	}
+	if !works {
+		t.Fatal("nothing works")
+	}
+}

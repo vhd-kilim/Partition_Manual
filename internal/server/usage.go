@@ -120,7 +120,7 @@ func (s *Server) handleUpdateInstall(w http.ResponseWriter, r *http.Request) {
 			return "", err
 		}
 		path, err := update.Default.Download(ctx, rel, dir, func(done, total uint64) {
-			emit("Baixando a versão "+rel.Version+"...", done, total)
+			emit(fmt.Sprintf("Baixando a versão %s...", rel.Version), done, total)
 		})
 		if err != nil {
 			return "", err

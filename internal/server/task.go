@@ -128,7 +128,7 @@ func (s *Server) Busy() bool {
 
 // BusyReason explains to the person why the window cannot be closed now.
 func (s *Server) BusyReason() string {
-	if s.settings.get().Language == "en" {
+	if s.english.Load() {
 		return "Partition Manual is still working on your disk. Wait for it to finish before closing, and do not turn the computer off."
 	}
 	return "O Partition Manual ainda está mexendo no disco. Espere terminar antes de fechar e não desligue o computador."

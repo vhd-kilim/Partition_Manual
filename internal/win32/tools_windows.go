@@ -161,33 +161,81 @@ func SetVolumeLabel(diskNumber int, sector uint64, p model.Partition, label stri
 	return nil
 }
 
+// The messages of fmifs.dll that matter here.
+const (
+	fmProgress     = 0x00
+	fmIncompatible = 0x03
+	fmDenied       = 0x06
+	fmProtected    = 0x07
+	fmInUse        = 0x08
+	fmDone         = 0x0B
+	fmBadLabel     = 0x0C
+	fmTooSmall     = 0x12
+	fmTooBig       = 0x13
+)
+
 var (
 	formatMu       sync.Mutex
 	formatProgress func(percent int)
-	formatErr      error
+	formatCodes    []uint32 // what was reported, except for progress
 	formatDone     bool
 	formatCallback = sync.OnceValue(func() uintptr {
 		return syscall.NewCallback(func(command, _ uint32, data unsafe.Pointer) uintptr {
-			switch command {
-			case 0: // progress
-				if formatProgress != nil && data != nil {
-					formatProgress(int(*(*uint32)(data)))
+			switch {
+			case command != fmProgress:
+				formatCodes = append(formatCodes, command)
+				if command == fmDone {
+					formatDone = data != nil && *(*byte)(data) != 0
 				}
-			case 0x0B: // done
-				formatDone = data != nil && *(*byte)(data) != 0
-			case 0x06:
-				formatErr = errors.New("o disco está protegido contra gravação ou falta permissão")
-			case 0x07:
-				formatErr = errors.New("este tamanho não é aceito para esse formato (o FAT32 do Windows vai só até 32 GB)")
-			case 0x08, 0x09:
-				formatErr = errors.New("a partição está em uso por outro programa")
-			case 0x10:
-				formatErr = errors.New("o nome escolhido não é aceito nesse formato")
+			case formatProgress != nil && data != nil:
+				formatProgress(int(*(*uint32)(data)))
 			}
 			return 1
 		})
 	})
 )
+
+// formatVolume runs the formatter of Windows once. The codes explain a failure.
+func formatVolume(root, fs, label string, quick bool, progress func(percent int)) (bool, []uint32, error) {
+	formatEx := syscall.NewLazyDLL(filepath.Join(os.Getenv("SystemRoot"), "System32", "fmifs.dll")).NewProc("FormatEx")
+	if err := formatEx.Find(); err != nil {
+		return false, nil, err
+	}
+	var args [3]*uint16
+	for i, a := range []string{root, fs, label} {
+		p, err := syscall.UTF16PtrFromString(a)
+		if err != nil {
+			return false, nil, err
+		}
+		args[i] = p
+	}
+	fast := uintptr(0)
+	if quick {
+		fast = 1
+	}
+	formatMu.Lock()
+	defer formatMu.Unlock()
+	formatProgress, formatCodes, formatDone = progress, nil, false
+	const fixedMedia = 12
+	_, _, _ = formatEx.Call(uintptr(unsafe.Pointer(args[0])), fixedMedia, uintptr(unsafe.Pointer(args[1])), uintptr(unsafe.Pointer(args[2])), fast, 0, formatCallback())
+	return formatDone, formatCodes, nil
+}
+
+func formatFailure(fs string, codes []uint32) error {
+	for _, c := range codes {
+		switch c {
+		case fmDenied, fmProtected:
+			return errors.New("o disco está protegido contra gravação ou falta permissão")
+		case fmInUse:
+			return errors.New("a partição está em uso por outro programa")
+		case fmBadLabel:
+			return errors.New("o nome escolhido não é aceito nesse formato")
+		case fmIncompatible, fmTooSmall, fmTooBig:
+			return errors.New("este tamanho não é aceito para esse formato (o FAT32 do Windows vai só até 32 GB)")
+		}
+	}
+	return fmt.Errorf("o Windows não conseguiu formatar em %s", fs)
+}
 
 // FormatPartition formats the volume of a partition, erasing what is on it.
 func FormatPartition(diskNumber int, sector uint64, p model.Partition, fs model.FilesystemType, label string, quick bool, progress func(percent int)) error {
@@ -208,45 +256,21 @@ func FormatPartition(diskNumber int, sector uint64, p model.Partition, fs model.
 		return err
 	}
 
-	lib := syscall.NewLazyDLL(filepath.Join(os.Getenv("SystemRoot"), "System32", "fmifs.dll"))
-	formatEx := lib.NewProc("FormatEx")
-	if err := formatEx.Find(); err != nil {
-		return err
+	forms := []string{strings.TrimSuffix(root, `\`), ensureTrailingBackslash(root)}
+	if letter := getVolumeDriveLetter(root); letter != "" {
+		forms = append([]string{letter + `\`}, forms...)
 	}
-	rootPtr, err := syscall.UTF16PtrFromString(ensureTrailingBackslash(root))
-	if err != nil {
-		return err
-	}
-	fsPtr, err := syscall.UTF16PtrFromString(name)
-	if err != nil {
-		return err
-	}
-	labelPtr, err := syscall.UTF16PtrFromString(label)
-	if err != nil {
-		return err
-	}
-	fast := uintptr(0)
-	if quick {
-		fast = 1
-	}
-
-	formatMu.Lock()
-	defer formatMu.Unlock()
+	var codes []uint32
 	for attempt := range 4 {
 		if attempt > 0 {
 			time.Sleep(time.Second) // a volume just created may still be settling
 		}
-		formatProgress, formatErr, formatDone = progress, nil, false
-		const fixedMedia = 12
-		_, _, _ = formatEx.Call(uintptr(unsafe.Pointer(rootPtr)), fixedMedia, uintptr(unsafe.Pointer(fsPtr)), uintptr(unsafe.Pointer(labelPtr)), fast, 0, formatCallback())
-		if formatDone {
-			return nil
+		done := false
+		if done, codes, err = formatVolume(forms[attempt%len(forms)], name, label, quick, progress); done || err != nil {
+			return err
 		}
 	}
-	if formatErr != nil {
-		return formatErr
-	}
-	return fmt.Errorf("o Windows não conseguiu formatar em %s", name)
+	return formatFailure(name, codes)
 }
 
 // EnableBackupPrivileges lets the program read folders that are closed even to administrators.

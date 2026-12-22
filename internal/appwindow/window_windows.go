@@ -235,6 +235,13 @@ func Run(o Options) error {
 		startErr = err
 		_, _, _ = procDestroyWindow.Call(hwnd)
 	}
+	if o.Language == "" {
+		o.Language = "en-US"
+		const portuguese = 0x16
+		if id, _, _ := syscall.NewLazyDLL("kernel32.dll").NewProc("GetUserDefaultUILanguage").Call(); id&0x3FF == portuguese {
+			o.Language = "pt-BR"
+		}
+	}
 	err = startWebView(hwnd, dataDir, o.Language, func(w *webView, err error) {
 		if err != nil {
 			quit(err)

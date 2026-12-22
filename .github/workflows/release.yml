@@ -12,8 +12,8 @@ permissions:
   contents: write
 
 jobs:
-  publish:
-    name: Build & Publish Windows Release ZIPs
+  build:
+    name: Test and build the program
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -25,39 +25,78 @@ jobs:
           go-version: "1.24"
           cache: false
 
+      - name: Check the tag against the version of the program
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          VERSION="$(sed -n 's/.*appVersion *= *"\(.*\)".*/\1/p' cmd/partition-manual/main.go)"
+          [ "$TAG" = "v$VERSION" ] || { echo "Tag $TAG, but the program says $VERSION"; exit 1; }
+
       - name: Verify tests
         run: go test -race -count=1 ./...
 
-      - name: Build and package Windows ZIPs (amd64 + 386)
+      - name: Build (amd64 + 386)
+        run: |
+          set -euo pipefail
+          for ARCH in amd64 386; do
+            GOOS=windows GOARCH="$ARCH" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -H=windowsgui" \
+              -o "dist/${ARCH}/PartitionManual.exe" ./cmd/partition-manual
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe
+          path: dist
+
+  installer:
+    name: Build the installer
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: exe
+          path: dist
+
+      - name: Inno Setup
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+        run: installer/build.ps1 -Version $env:TAG.TrimStart('v') -Dist dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup
+          path: installer/Output/*.exe
+
+  publish:
+    name: Publish the release
+    needs: installer
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: in
+
+      - name: Package
         env:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          case "$TAG" in
-            v[0-9]*) ;;
-            *) echo "Tag must start with 'v' (e.g. v1.0.1), got: $TAG"; exit 1 ;;
-          esac
-
-          STAGE="$(mktemp -d)"
-          DIST="${STAGE}/dist"
-          mkdir -p "$DIST"
-
+          mkdir -p out
+          cp in/setup/*.exe out/
           for ARCH in amd64 386; do
-            PKG_DIR="${STAGE}/${ARCH}/PartitionManual"
-            mkdir -p "$PKG_DIR"
-
-            GOOS=windows GOARCH="$ARCH" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
-              -o "${PKG_DIR}/PartitionManual.exe" ./cmd/partition-manual
-
-            cp cmd/partition-manual/app.manifest "${PKG_DIR}/PartitionManual.exe.manifest"
-            cp README.md SAFETY.md AI_VERIFICATION_GUIDE.md "${PKG_DIR}/"
-
-            (cd "${STAGE}/${ARCH}" && zip -r -9 "${DIST}/PartitionManual-${TAG}-windows-${ARCH}.zip" PartitionManual)
+            mkdir -p "pkg/${ARCH}/PartitionManual"
+            cp "in/exe/${ARCH}/PartitionManual.exe" README.md SAFETY.md "pkg/${ARCH}/PartitionManual/"
+            (cd "pkg/${ARCH}" && zip -r -9 "../../out/PartitionManual-${TAG}-windows-${ARCH}.zip" PartitionManual)
           done
-
-          (cd "$DIST" && sha256sum "PartitionManual-${TAG}-windows-amd64.zip" "PartitionManual-${TAG}-windows-386.zip" > SHA256SUMS.txt)
-          ls -lh "$DIST"
-          echo "DIST_DIR=$DIST" >> "$GITHUB_ENV"
+          (cd out && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Create or update GitHub Release
         env:
@@ -66,17 +105,10 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber \
-              "${DIST_DIR}/PartitionManual-${TAG}-windows-amd64.zip" \
-              "${DIST_DIR}/PartitionManual-${TAG}-windows-386.zip" \
-              "${DIST_DIR}/SHA256SUMS.txt"
+            gh release upload "$TAG" --clobber out/*
           else
             # v1.2.3-beta.1 and the like never become the "latest" download.
             PRERELEASE=()
             case "$TAG" in *-*) PRERELEASE=(--prerelease) ;; esac
-            gh release create "$TAG" --generate-notes "${PRERELEASE[@]}" \
-              --title "Partition Manual ${TAG} (Windows)" \
-              "${DIST_DIR}/PartitionManual-${TAG}-windows-amd64.zip" \
-              "${DIST_DIR}/PartitionManual-${TAG}-windows-386.zip" \
-              "${DIST_DIR}/SHA256SUMS.txt"
+            gh release create "$TAG" --generate-notes "${PRERELEASE[@]}" --title "Partition Manual ${TAG} (Windows)" out/*
           fi

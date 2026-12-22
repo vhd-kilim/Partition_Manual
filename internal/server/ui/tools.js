@@ -936,6 +936,7 @@
   async function saveSettings() {
     settings = await post('/api/settings', { language: el('set-language').value, check_updates: el('set-updates').checked });
     window.I18N.setLanguage(settings.language);
+    ping();
     PM.renderAll(false, false);
   }
 
@@ -963,6 +964,10 @@
   }
 
   // --- Start ---
+
+  function ping() {
+    void apiFetch(`/api/ping?lang=${window.I18N.language()}`).catch(() => { /* closing */ });
+  }
 
   PM.onRender = () => {
     renderDisks();
@@ -1032,14 +1037,17 @@
     for (const type of ['dragover', 'drop']) document.addEventListener(type, (ev) => ev.preventDefault());
 
     // Tells the program that somebody is there; it closes by itself when nobody is.
-    setInterval(() => void apiFetch('/api/ping').catch(() => {}), 20000);
+    setInterval(ping, 20000);
 
     try {
       settings = await apiFetch('/api/settings');
       window.I18N.setLanguage(settings.language);
       el('set-language').value = settings.language;
       el('set-updates').checked = settings.check_updates;
-    } catch (_) { /* defaults */ }
+    } catch (_) {
+      window.I18N.setLanguage('');
+    }
+    ping();
     await PM.start;
     layoutViews();
     if (settings.check_updates && state.status && state.status.mode === 'physical') void checkUpdate(false);

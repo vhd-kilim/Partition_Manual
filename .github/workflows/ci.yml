@@ -129,7 +129,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [ScatteredVolume, InUse, MoveKeepsLetter, PartitionLife, ConvertToGPT, CloneDataDisk, CloneSystemDisk, ToolsRunningWindows, ToolsUsage]
+        test: [ScatteredVolume, InUse, MoveKeepsLetter, PartitionLife, ConvertToGPT, CloneDataDisk, CloneSystemDisk, ToolsRunningWindows, ToolsUsage, FormatEx]
 
     steps:
       - name: Checkout repository
@@ -146,3 +146,37 @@ jobs:
         env:
           PM_REAL_NTFS: '1'
         run: go test -v -count=1 -timeout 15m -run 'TestReal.*${{ matrix.test }}$' ./internal/win32 ./internal/server
+
+  app:
+    name: Instalador e janela do programa
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+
+      - name: Build the program and the installer
+        shell: pwsh
+        run: |
+          foreach ($arch in 'amd64', '386') {
+            $env:GOOS = 'windows'; $env:GOARCH = $arch; $env:CGO_ENABLED = '0'
+            go build -trimpath -ldflags='-s -w -H=windowsgui' -o "dist/$arch/PartitionManual.exe" ./cmd/partition-manual
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          installer/build.ps1 -Version 0.0.1 -Dist dist
+
+      - name: Install, open, look, close and uninstall
+        shell: pwsh
+        run: installer/smoke.ps1
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: janela
+          path: shots

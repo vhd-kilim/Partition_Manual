@@ -175,6 +175,7 @@ type Server struct {
 	release   *update.Release
 	settings  *settingsStore
 	lastSeen  atomic.Int64
+	english   atomic.Bool // what the interface is showing
 
 	handler http.Handler
 	wg      sync.WaitGroup
@@ -433,6 +434,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/update", s.requireToken(false, s.handleUpdateCheck))
 	mux.HandleFunc("POST /api/update/install", s.requireToken(false, s.handleUpdateInstall))
 	mux.HandleFunc("GET /api/ping", s.requireToken(false, func(w http.ResponseWriter, r *http.Request) {
+		s.english.Store(r.URL.Query().Get("lang") == "en")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}))
 	mux.HandleFunc("GET /api/audit", s.requireToken(false, s.handleAudit))

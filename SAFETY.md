@@ -16,13 +16,16 @@ Este documento detalha as regras de segurança aplicadas pelo **Partition Manual
 
 ## Redução NTFS em 2 Fases (Win32)
 
-Para volumes NTFS no Windows, `internal/win32/volume_windows.go` utiliza `FSCTL_SHRINK_VOLUME` em duas etapas seguras:
+Para volumes NTFS no Windows, `internal/win32` e `internal/ntfsmove` fazem a redução em três etapas:
 
-1. **Fase 1 (`ShrinkPrepare`):** O driver NTFS move clusters ocupados além do novo limite para dentro da faixa alvo.
-2. **Fase 2 (`ShrinkCommit`):** Confirma o novo tamanho do volume (`NewNumberOfSectors = 0` no payload). Caso o commit falhe, o código emite automaticamente **`ShrinkAbort`** para reverter a preparação sem deixar o volume em estado pendente.
+1. **`ShrinkPrepare`:** a partir daqui o NTFS não grava mais nada além do novo limite.
+2. **Mudança dos arquivos:** o programa lê a MFT, acha tudo o que ocupa clusters além do limite (arquivos, pastas, fluxos alternativos e a própria MFT) e leva para o espaço livre do começo com `FSCTL_MOVE_FILE`. Quem move é o próprio driver NTFS, então uma queda de energia no meio não corrompe arquivos.
+3. **`ShrinkCommit`:** confirma o novo tamanho. Se algo não pôde ser movido, o programa emite **`ShrinkAbort`**, diz qual arquivo impediu e não corta nada.
 
-Observações importantes:
-- Arquivos imóveis do Windows (como `pagefile.sys`, `hiberfil.sys` e pontos de restauração VSS) limitam o quanto uma partição NTFS pode ser reduzida. O tamanho mínimo seguro é consultado via `FSCTL_GET_NTFS_VOLUME_DATA` e `FSCTL_GET_VOLUME_BITMAP`.
+- `pagefile.sys`, `swapfile.sys` e `hiberfil.sys` em uso não saem do lugar com o Windows ligado. Se estiverem no caminho, o plano já é gerado para o Modo Pré-OS.
+- Pontos de restauração (VSS) no caminho podem impedir o corte. O programa avisa, mas não os apaga sozinho: apague em *Proteção do Sistema > Configurar > Excluir*.
+- O tamanho mínimo é o espaço em uso mais uma folga (1 GiB no Windows em uso), sem passar por cima do que o NTFS não deixa mover (`$LogFile`, `$Bitmap`, `$MFTMirr` e o início da `$MFT`), que normalmente fica nos primeiros 3 a 4 GB.
+- Depois de mudar só o tamanho, o Windows é avisado com `IOCTL_DISK_GROW_PARTITION`, sem desmontar o volume. Partições movidas recebem de volta a mesma letra.
 - Mantenha sempre margem de segurança livre na partição de origem (`C:`) para o funcionamento estável do Windows.
 
 ## Partições Linux ext2 / ext3 / ext4

@@ -54,6 +54,7 @@ flowchart TD
 | `internal/planner` | Diagnóstico de fragmentação/bloqueio (`DiagnoseDisk`), planejamento mínimo em TBW (`PlanTransfer`, `PlanResize`, `PlanCompact`, `PlanMove`) e verificador formal independente (`VerifyPlan`). |
 | `internal/engine` | Interface `BlockDevice`/`VolumeController`, `FileDevice` estritamente alinhado a setor, cópia segura contra sobreposição (`OverlapSafeCopy`), atualização do `HiddenSectors` no BPB NTFS (`UpdateNTFSHiddenSectors`), journal atômico (`SaveJournalAtomic`, `CaptureTableBackup`, `RestoreTableBackup`), `PreflightCheck` e executor (`ExecutePlan`, `ResumeFromJournal`). |
 | `internal/preos` | Modo Pré-OS (estilo AOMEI) usando o próprio `Winre.wim` do Windows em RAM-disk: checagem de pré-requisitos (BitLocker, espaço livre, arquitetura 64-bit, UEFI/BIOS), injeção via `DISM` + `winpeshl.ini`, agendamento único `bcdedit /bootsequence`, execução offline com identificação do disco por `DiskGUID`/`MBRSignature`, deleção do WIM temporário antes da movimentação, reparo condicional de boot (`bcdboot`) e retorno de `result.json` ao Windows. |
+| `internal/ntfsmove` | Lê a MFT, descobre quem ocupa o final de um volume NTFS e decide para onde cada pedaço vai antes da redução. Independente de plataforma e testado com volumes simulados. |
 | `internal/win32` | Implementação nativa Windows (`//go:build windows`) para enumeração e I/O físico (`\\.\PhysicalDriveN`), detecção de SSD/TRIM/alinhamento/firmware (`GetFirmwareType`), resolução de volumes por extent exato com retry PnP (`FindVolumeRootForExtent`, `FindDiskByIdentity`), lock/dismount, NTFS shrink/extend e elevação UAC (`ShellExecuteW "runas"`). Off-Windows usa `provider_stub.go`. |
 | `internal/server` | Servidor HTTP local em `127.0.0.1` com UI web embutida (`//go:embed ui/*`), armazenamento server-side de planos (`plan_id` + `plan_hash`), endpoints `/api/preos/*`, SSE para progresso em tempo real, endpoint de auditoria (`/api/audit`) e proteção por loopback/Origin/token. |
 | `cmd/partition-manual` | Ponto de entrada CLI (`gui`, `inspect`, `plan`, `verify`, `apply`, `recover`, `preos`, `preos-run`, `version`, `help`), launcher de navegador (`Edge --app` / `Chrome --app` / `rundll32` no Windows; `xdg-open` / `open` off-Windows) e `app.manifest`. |
@@ -131,7 +132,7 @@ Em `internal/win32/`:
   - `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` (mapeia partição → volume)
   - `FSCTL_GET_NTFS_VOLUME_DATA` e `FSCTL_GET_VOLUME_BITMAP` (consulta de tamanho mínimo seguro)
   - `FSCTL_LOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`, `FSCTL_ALLOW_EXTENDED_DASD_IO`, `FSCTL_UNLOCK_VOLUME`
-  - `FSCTL_SHRINK_VOLUME` em **2 fases** (`ShrinkPrepare` → `ShrinkCommit`, com `ShrinkAbort` em caso de falha)
+  - `FSCTL_SHRINK_VOLUME` com mudança de arquivos no meio (`ShrinkPrepare` → `FSCTL_MOVE_FILE` → `ShrinkCommit`, com `ShrinkAbort` em caso de falha)
   - `FSCTL_EXTEND_VOLUME` para expansão online de NTFS
 - **Elevação UAC (`elevation_windows.go`):** Verificação via `TokenElevation` e relançamento via `ShellExecuteW` com verbo `"runas"`.
 - **Linux ext2/ext3/ext4:** Sem WSL (o `wsl --mount` não anexa o disco do Windows em execução). Aumentar = só a entrada da tabela cresce, com nota no plano para rodar `sudo resize2fs` no Linux; mover = cópia bit a bit pelo motor; reduzir = recusado pelo planejador em disco real.

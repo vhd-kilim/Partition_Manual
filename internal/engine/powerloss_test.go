@@ -83,7 +83,9 @@ func (d *sparseDisk) Close() error       { return nil }
 func (d *sparseDisk) LockAndDismountVolumes(_, _ uint64) (func() error, error) {
 	return func() error { return nil }, nil
 }
-func (d *sparseDisk) ShrinkFilesystem(model.Partition, uint64) error { return nil }
+func (d *sparseDisk) ShrinkFilesystem(context.Context, model.Partition, uint64, func(uint64, uint64)) error {
+	return nil
+}
 func (d *sparseDisk) ExtendFilesystem(model.Partition, uint64) error { return nil }
 func (d *sparseDisk) RefreshOSPartitionTable() error                 { d.refreshed++; return nil }
 func (d *sparseDisk) TrimRange(_, _ uint64) error                    { return d.trimErr }

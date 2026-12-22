@@ -3,6 +3,7 @@
 package win32
 
 import (
+	"context"
 	"errors"
 
 	"github.com/vhd-kilim/Partition_Manual/internal/engine"
@@ -55,4 +56,9 @@ func DetectFirmwareType() string {
 // EnsureVolumeDriveLetter assigns or returns a drive letter for a volume GUID (unsupported off Windows).
 func EnsureVolumeDriveLetter(_ string) (string, func(), error) {
 	return "", func() {}, ErrNotWindows
+}
+
+// OnlineShrinkObstacles inspects a mounted NTFS volume before shrinking it (unsupported off Windows).
+func OnlineShrinkObstacles(_ context.Context, _ int, _ uint64, _ model.Partition, _ uint64) (model.ShrinkObstacles, error) {
+	return model.ShrinkObstacles{}, ErrNotWindows
 }

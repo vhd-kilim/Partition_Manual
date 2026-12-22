@@ -240,6 +240,13 @@ type Plan struct {
 	Verified               bool             `json:"verified"`
 }
 
+// ShrinkObstacles describes what lies in the part of a volume that is about to be cut off.
+type ShrinkObstacles struct {
+	BytesToRelocate uint64
+	LockedFiles     []string // files a running Windows does not let anyone move
+	RestorePoints   bool     // shadow copies stored in the way
+}
+
 // TransferRequest asks the planner to shrink a source partition and expand a target partition.
 type TransferRequest struct {
 	SourcePartitionID           string `json:"source_partition_id"`

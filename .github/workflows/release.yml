@@ -71,7 +71,10 @@ jobs:
               "${DIST_DIR}/PartitionManual-${TAG}-windows-386.zip" \
               "${DIST_DIR}/SHA256SUMS.txt"
           else
-            gh release create "$TAG" --generate-notes \
+            # v1.2.3-beta.1 and the like never become the "latest" download.
+            PRERELEASE=()
+            case "$TAG" in *-*) PRERELEASE=(--prerelease) ;; esac
+            gh release create "$TAG" --generate-notes "${PRERELEASE[@]}" \
               --title "Partition Manual ${TAG} (Windows)" \
               "${DIST_DIR}/PartitionManual-${TAG}-windows-amd64.zip" \
               "${DIST_DIR}/PartitionManual-${TAG}-windows-386.zip" \

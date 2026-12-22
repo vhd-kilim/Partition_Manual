@@ -4,6 +4,7 @@ package win32
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -228,19 +229,6 @@ func (d *PhysicalDiskDevice) Close() error {
 	return syscall.CloseHandle(d.handle)
 }
 
-// RefreshOSPartitionTable asks Windows to re-read the partition table via IOCTL_DISK_UPDATE_PROPERTIES.
-func (d *PhysicalDiskDevice) RefreshOSPartitionTable() error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed {
-		return errors.New("dispositivo de disco fechado")
-	}
-	if _, err := deviceIoControl(d.handle, IOCTL_DISK_UPDATE_PROPERTIES, nil, nil); err != nil {
-		return fmt.Errorf("IOCTL_DISK_UPDATE_PROPERTIES em PhysicalDrive%d: %w", d.diskNumber, err)
-	}
-	return nil
-}
-
 // TrimRange sends IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES (DeviceDsmAction_Trim) for [startByte, startByte+lengthBytes).
 func (d *PhysicalDiskDevice) TrimRange(startByte, lengthBytes uint64) error {
 	if d.readOnly {
@@ -289,8 +277,8 @@ func (d *PhysicalDiskDevice) LockAndDismountVolumes(startLBA, endLBA uint64) (fu
 }
 
 // ShrinkFilesystem shrinks the specified partition's filesystem on this disk.
-func (d *PhysicalDiskDevice) ShrinkFilesystem(part model.Partition, newSizeBytes uint64) error {
-	return shrinkFilesystem(d.diskNumber, d.sectorSize, part, newSizeBytes)
+func (d *PhysicalDiskDevice) ShrinkFilesystem(ctx context.Context, part model.Partition, newSizeBytes uint64, progress func(done, total uint64)) error {
+	return shrinkFilesystem(ctx, d.diskNumber, d.sectorSize, part, newSizeBytes, progress)
 }
 
 // ExtendFilesystem extends the specified partition's filesystem on this disk.

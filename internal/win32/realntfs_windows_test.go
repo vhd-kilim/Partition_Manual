@@ -177,6 +177,15 @@ func ntfsPartition(t *testing.T, d model.Disk) model.Partition {
 	return model.Partition{}
 }
 
+func movePartition(t *testing.T, n int, d model.Disk, p model.Partition, start uint64) error {
+	t.Helper()
+	plan, err := planner.PlanMove(d, model.MoveRequest{PartitionID: p.ID, TargetStartLBA: start})
+	if err != nil {
+		return err
+	}
+	return execute(t, n, plan)
+}
+
 func shrinkWithPlan(t *testing.T, n int, newSize uint64) error {
 	t.Helper()
 	d := findDisk(t, n)
@@ -184,6 +193,11 @@ func shrinkWithPlan(t *testing.T, n int, newSize uint64) error {
 	if err != nil {
 		return err
 	}
+	return execute(t, n, plan)
+}
+
+func execute(t *testing.T, n int, plan *model.Plan) error {
+	t.Helper()
 	dev, err := OpenPhysicalDisk(n, true)
 	if err != nil {
 		return err
@@ -231,6 +245,11 @@ func TestRealShrinkScatteredVolume(t *testing.T) {
 	fillScattered(t, rand.New(rand.NewSource(1)))
 	want := hashTree(t, `T:\data`)
 	p := ntfsPartition(t, findDisk(t, n))
+	held, err := os.Create(`T:\held-open.txt`) // must stay usable while the volume shrinks under it
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Close() }()
 	t.Logf("files=%d size=%d MiB used=%d MiB minimum here=%d MiB, minimum in Disk Management=%s",
 		len(want), p.SizeBytes>>20, p.UsedBytes>>20, p.MinSizeBytes>>20,
 		ps(t, "[math]::Round((Get-PartitionSupportedSize -DriveLetter T).SizeMin/1MB)"))
@@ -240,7 +259,13 @@ func TestRealShrinkScatteredVolume(t *testing.T) {
 	if err := shrinkWithPlan(t, n, target); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := held.WriteString("still here"); err != nil {
+		t.Errorf("open file broke: %v", err)
+	}
 	after := ntfsPartition(t, findDisk(t, n))
+	if after.DriveLetter != "T:" || after.VolumeGUID != p.VolumeGUID || after.UniqueGUID != p.UniqueGUID {
+		t.Errorf("volume identity changed: %s %s %s -> %s %s %s", p.DriveLetter, p.VolumeGUID, p.UniqueGUID, after.DriveLetter, after.VolumeGUID, after.UniqueGUID)
+	}
 	if after.SizeBytes > target+2<<20 {
 		t.Fatalf("size %d, want about %d", after.SizeBytes, target)
 	}
@@ -253,6 +278,18 @@ func TestRealShrinkScatteredVolume(t *testing.T) {
 	}
 	write(t, `T:\after.bin`, make([]byte, 100<<20))
 	checkVolume(t, want)
+
+	// Moving it to another place keeps the letter as well.
+	_ = held.Close()
+	d = findDisk(t, n)
+	p = ntfsPartition(t, d)
+	if err := movePartition(t, n, d, p, p.StartLBA+(150<<20)/d.LogicalSectorSize); err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	checkVolume(t, want)
+	if moved := ntfsPartition(t, findDisk(t, n)); moved.StartLBA == p.StartLBA || moved.DriveLetter != "T:" {
+		t.Errorf("after the move: start %d -> %d, letter %s", p.StartLBA, moved.StartLBA, moved.DriveLetter)
+	}
 }
 
 // A file held open without sharing is still relocated: the driver moves it underneath.
@@ -324,12 +361,18 @@ func TestRealShrinkRunningWindows(t *testing.T) {
 			}
 			defer func() { _ = dev.Close() }()
 			began = time.Now()
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			logged := began
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
 			last := ""
 			_, err = engine.ExecutePlan(ctx, dev, plan, engine.ExecOptions{
 				JournalPath: filepath.Join(t.TempDir(), "journal.json"),
-				OnProgress:  func(ev model.ProgressEvent) { last = ev.Message },
+				OnProgress: func(ev model.ProgressEvent) {
+					if last = ev.Message; time.Since(logged) > 20*time.Second {
+						logged = time.Now()
+						t.Logf("%v %s", time.Since(began), last)
+					}
+				},
 			})
 			t.Logf("shrink of C: took %v, last: %s", time.Since(began), last)
 			if err != nil {

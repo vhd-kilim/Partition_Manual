@@ -229,8 +229,11 @@ func (d *PhysicalDiskDevice) Close() error {
 	return syscall.CloseHandle(d.handle)
 }
 
-// RefreshOSPartitionTable asks Windows to re-read the partition table via IOCTL_DISK_UPDATE_PROPERTIES.
+// RefreshOSPartitionTable makes Windows adopt the partition table written to the disk.
 func (d *PhysicalDiskDevice) RefreshOSPartitionTable() error {
+	if d.announceLayout() == nil {
+		return nil
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {

@@ -153,7 +153,18 @@ func fillScattered(t *testing.T, r *rand.Rand) {
 
 func findDisk(t *testing.T, n int) model.Disk {
 	t.Helper()
+	began := time.Now()
 	disks, err := EnumerateDisks()
+	if took := time.Since(began); took > 3*time.Second {
+		began = time.Now()
+		vols, _ := enumerateMountedVolumes()
+		t.Logf("listing the disks took %v (volumes alone: %v)", took, time.Since(began))
+		for _, v := range vols {
+			began = time.Now()
+			min, err := QueryNTFSMinSizeBytes(v.volumeDevicePath, false)
+			t.Logf("  minimum of %s %s: %d %v in %v", v.driveLetter, v.filesystem, min, err, time.Since(began))
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +433,7 @@ func TestRealMoveKeepsLetter(t *testing.T) {
 				delta := (100 << 20) / d.LogicalSectorSize
 				start := p.StartLBA + delta
 				if i%2 == 1 {
-					start = p.StartLBA - delta
+					start = max(p.StartLBA-delta, 2048)
 				}
 				began := time.Now()
 				if err := movePartition(t, n, d, p, start); err != nil {

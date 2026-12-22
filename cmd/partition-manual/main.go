@@ -24,7 +24,7 @@ import (
 	"github.com/vhd-kilim/Partition_Manual/internal/win32"
 )
 
-const appVersion = "1.2.2"
+const appVersion = "1.3.0"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {

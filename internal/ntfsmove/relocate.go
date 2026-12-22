@@ -69,13 +69,16 @@ func (e *BlockedError) Error() string {
 }
 
 const (
-	maxPasses  = 8
+	maxPasses  = 12
+	maxStuck   = 4     // passes in a row without moving anything
 	moveChunk  = 16384 // clusters per driver call: 64 MiB with 4 KiB clusters
 	maxRetries = 8
 	workers    = 4
 )
 
-var passDelay = 500 * time.Millisecond
+// passDelay outlasts, over maxStuck passes, the few seconds NTFS needs to really release
+// clusters that were just freed (until then moving anything into them is refused).
+var passDelay = 2 * time.Second
 
 // Scan lists every stream that owns clusters at or beyond limit.
 func Scan(ctx context.Context, vol Volume, limit int64) ([]Item, error) {
@@ -157,7 +160,7 @@ func buildPath(vol Volume, record uint64) string {
 // progress receives the clusters moved so far and the estimated total.
 func Relocate(ctx context.Context, vol Volume, limit int64, progress func(done, total int64)) error {
 	var done int64
-	stuck := false
+	stuck := 0
 	for pass := 0; ; pass++ {
 		items, err := Scan(ctx, vol, limit)
 		if err != nil {
@@ -187,10 +190,13 @@ func Relocate(ctx context.Context, vol Volume, limit int64, progress func(done, 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		// Files in use may change between looking and moving, so failures get another chance;
-		// two passes in a row without moving anything mean the rest really is stuck.
-		noProgress := done == before
-		if len(failed) > 0 && ((noProgress && stuck) || pass+1 >= maxPasses) {
+		// Files in use may change between looking and moving, so failures get other chances.
+		if done == before {
+			stuck++
+		} else {
+			stuck = 0
+		}
+		if len(failed) > 0 && (stuck >= maxStuck || pass+1 >= maxPasses) {
 			for _, it := range failed {
 				if errors.Is(it.Err, errNoSpace) {
 					return errNoSpace
@@ -201,7 +207,6 @@ func Relocate(ctx context.Context, vol Volume, limit int64, progress func(done, 
 		if len(failed) == 0 && pass+1 >= maxPasses {
 			return &BlockedError{Items: items}
 		}
-		stuck = noProgress
 		if len(failed) > 0 {
 			select {
 			case <-ctx.Done():
@@ -257,6 +262,16 @@ func moveItem(ctx context.Context, vol Volume, space *freeSpace, it Item, limit 
 	if err != nil {
 		return err
 	}
+	var refused []freeRun // destinations that failed although they look free
+	settle := func(err error) error {
+		if err != nil {
+			// The stream is what cannot move: others may still use these.
+			for _, r := range refused {
+				space.add(r)
+			}
+		}
+		return err
+	}
 	retries := 0
 	for _, e := range extents {
 		if skip := limit - e.LCN; skip > 0 {
@@ -268,7 +283,7 @@ func moveItem(ctx context.Context, vol Volume, space *freeSpace, it Item, limit 
 		for e.Count > 0 {
 			run, ok := space.take(e.Count)
 			if !ok {
-				return errNoSpace
+				return settle(errNoSpace)
 			}
 			for run.count > 0 {
 				if err := ctx.Err(); err != nil {
@@ -277,10 +292,11 @@ func moveItem(ctx context.Context, vol Volume, space *freeSpace, it Item, limit 
 				n := min(run.count, moveChunk)
 				if err := f.Move(e.VCN, run.start, n); err != nil {
 					// Someone may have taken the destination first; if so, use what is left of it.
-					retries++
-					taken := returnUnused(vol, space, run, limit)
-					if retries > maxRetries || !taken {
-						return err
+					if !returnUnused(vol, space, run, limit) {
+						refused = append(refused, run)
+					}
+					if retries++; retries > maxRetries {
+						return settle(err)
 					}
 					break
 				}
@@ -293,23 +309,28 @@ func moveItem(ctx context.Context, vol Volume, space *freeSpace, it Item, limit 
 	return nil
 }
 
-// returnUnused gives back the part of run that is still free and reports whether any of it
-// was taken by someone else.
+// returnUnused reports whether part of run was taken by someone else, giving back the rest.
 func returnUnused(vol Volume, space *freeSpace, run freeRun, limit int64) (taken bool) {
 	bitmap, err := vol.Bitmap()
 	if err != nil {
 		return false
 	}
 	start := run.start
+	var free []freeRun
 	for c := run.start; c < min(run.start+run.count, limit, int64(len(bitmap))*8); c++ {
 		if bitmapUsed(bitmap, c) {
 			taken = true
-			space.add(freeRun{start, c - start})
+			free = append(free, freeRun{start, c - start})
 			start = c + 1
 		}
 	}
-	space.add(freeRun{start, run.start + run.count - start})
-	return taken
+	if !taken {
+		return false
+	}
+	for _, r := range append(free, freeRun{start, run.start + run.count - start}) {
+		space.add(r)
+	}
+	return true
 }
 
 // FixedEnd returns the first cluster after the metadata the driver cannot relocate.

@@ -10,19 +10,20 @@ Não é necessário instalar Go nem compilar nada para usar no Windows:
 
 1. Acesse a página de [Releases](https://github.com/vhd-kilim/Partition_Manual/releases/latest).
 2. Baixe o pacote pronto:
-   - **`PartitionManual-v1.2.2-windows-amd64.zip`** — recomendado (Windows 10/11 64-bit).
-   - **`PartitionManual-v1.2.2-windows-386.zip`** — sistemas Windows 32-bit.
+   - **`PartitionManual-v1.3.0-windows-amd64.zip`** — recomendado (Windows 10/11 64-bit).
+   - **`PartitionManual-v1.3.0-windows-386.zip`** — sistemas Windows 32-bit.
 3. Extraia o arquivo `.zip` em qualquer pasta.
 4. Dê duplo clique em **`PartitionManual.exe`**. O programa pede permissão de administrador (aviso do Windows/UAC) e abre a interface no navegador já mostrando os discos do computador.
 5. *(Opcional)* Verifique a integridade do download usando `SHA256SUMS.txt`:
    ```powershell
-   certutil -hashfile PartitionManual-v1.2.2-windows-amd64.zip SHA256
+   certutil -hashfile PartitionManual-v1.3.0-windows-amd64.zip SHA256
    ```
 
 Não é preciso WSL, Linux nem nenhum outro programa instalado: tudo é feito com as APIs nativas do Windows.
 
 ## Principais Recursos
 
+- **Reduz até o espaço realmente usado:** antes de cortar uma partição NTFS, o programa leva os arquivos que estão no final para o espaço livre do começo, inclusive no `C:` com o Windows ligado. O Gerenciamento de Disco costuma parar bem antes. Se `pagefile.sys` ou `hiberfil.sys` estiverem no caminho, o plano vai para o Modo Pré-OS.
 - **Modo Pré-OS em RAM (estilo AOMEI — move até o Windows ativo!):** Quando um plano precisa deslocar o início da partição do Windows em uso (`offline_preos_required`) — ou quando arquivos travados impedem o shrink online — o programa prepara uma cópia temporária do **`Winre.wim`**, injeta o executável e o plano verificado (SHA-256) via `DISM`, agenda **uma única reinicialização** (`bcdedit /bootsequence`, sem risco de loop de boot), executa toda a movimentação com o Windows desligado e volta automaticamente ao Windows.
 - **Controle total (4 abas):** Transferir espaço entre SOs, Redimensionar partição, Compactar & Alinhar SSD e **Mover Partição** (posicionar qualquer partição em qualquer ponto do SSD/HD deslocando vizinhas automaticamente).
 - **Reorganização inteligente com otimização de TBW (SSD):** Planejador por programação dinâmica ($O(n^2)$) que encontra a alocação válida que **minimiza bytes movidos** (e portanto desgaste de escrita TBW em SATA SSD e NVMe SSD), mantendo partições críticas (como `EFI` e `MSR`) estacionárias sempre que possível.

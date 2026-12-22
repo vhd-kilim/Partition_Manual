@@ -31,6 +31,8 @@ type fakeVolume struct {
 	bitmap  []byte
 	data    []uint32 // content of each cluster
 	records uint64
+	passes  int
+	refuse  map[int64]int // cluster -> passes until it is accepted as destination
 	onMove  func(v *fakeVolume, lcn, count int64)
 }
 
@@ -173,7 +175,10 @@ func buildRecord(num, base uint64, f *fakeFile, extents []Extent, withName bool)
 	return buf
 }
 
-func (v *fakeVolume) RecordCount() (uint64, error) { return v.records, nil }
+func (v *fakeVolume) RecordCount() (uint64, error) {
+	v.passes++
+	return v.records, nil
+}
 func (v *fakeVolume) Bitmap() ([]byte, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -229,6 +234,11 @@ func (h *fakeHandle) Move(vcn, lcn, count int64) error {
 	for c := lcn; c < lcn+count; c++ {
 		if bitmapUsed(h.v.bitmap, c) {
 			return errors.New("destination in use")
+		}
+	}
+	for c := lcn; c < lcn+count; c++ {
+		if h.v.passes <= h.v.refuse[c] {
+			return errors.New("access denied")
 		}
 	}
 	var out []Extent
@@ -392,4 +402,18 @@ func TestParseRecordRejectsGarbage(t *testing.T) {
 		_, _ = ParseRecord(b[:r.Intn(len(b))], 100) // must not panic
 		_, _ = ParseRecord(b, 100)
 	}
+}
+
+// NTFS refuses destinations freed moments ago even though the bitmap shows them as free.
+func TestRelocateRecentlyFreedDestinations(t *testing.T) {
+	v := randomVolume(rand.New(rand.NewSource(6)), 8000, 80)
+	limit := v.used() + 100
+	v.refuse = map[int64]int{}
+	for c := int64(0); c < limit; c += 3 {
+		v.refuse[c] = 3
+	}
+	if err := Relocate(context.Background(), v, limit, nil); err != nil {
+		t.Fatal(err)
+	}
+	v.check(t, limit)
 }

@@ -121,3 +121,28 @@ jobs:
         with:
           name: PartitionManual-windows-amd64
           path: dist/PartitionManual.exe
+
+  real-ntfs:
+    name: Redução de NTFS real (${{ matrix.test }})
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [Scattered, InUse]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+
+      - name: Shrink, grow and move a virtual disk
+        shell: bash
+        env:
+          PM_REAL_NTFS: '1'
+        run: go test -v -count=1 -timeout 15m -run 'TestReal.*${{ matrix.test }}' ./internal/win32

@@ -323,6 +323,7 @@ func TestRealShrinkInUse(t *testing.T) {
 				return
 			default:
 				_ = os.WriteFile(fmt.Sprintf(`T:\busy%d.tmp`, i%5), make([]byte, (i%40)*10000), 0o600)
+				time.Sleep(20 * time.Millisecond)
 			}
 		}
 	}()

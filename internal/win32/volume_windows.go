@@ -766,6 +766,9 @@ func shrinkFilesystem(ctx context.Context, diskNumber int, sectorSize uint64, pa
 			return fmt.Errorf("novo tamanho NTFS inválido (%d bytes)", newSizeBytes)
 		}
 
+		if data.NumberSectors > 0 && uint64(data.NumberSectors) <= newSectors {
+			return nil // already cut before an interruption
+		}
 		return shrinkNTFS(ctx, handle, volPath, newSizeBytes, newSectors, progress)
 
 	case model.FSExt2, model.FSExt3, model.FSExt4:

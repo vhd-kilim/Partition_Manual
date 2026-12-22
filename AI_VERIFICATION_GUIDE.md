@@ -113,7 +113,7 @@ go run ./tools/mkimage -scenario dualboot-win11-ubuntu -out /tmp/dualboot.img
 O servidor imprime na saída padrão:
 
 ```text
-Partition Manual v1.3.0 iniciado.
+Partition Manual v1.3.0-beta.1 iniciado.
 URL: http://127.0.0.1:<PORTA>/?token=<TOKEN_HEX_64>
 ```
 
@@ -137,7 +137,7 @@ curl -fsS \
     "arch": "amd64",
     "is_admin": false,
     "windows_supported": false,
-    "version": "1.3.0",
+    "version": "1.3.0-beta.1",
     "image_path": "/tmp/dualboot.img"
   },
   "disk": {

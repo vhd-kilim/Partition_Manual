@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [Scattered, InUse]
+        test: [RunningWindows, "RunningWindows$", "RunningWindow"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

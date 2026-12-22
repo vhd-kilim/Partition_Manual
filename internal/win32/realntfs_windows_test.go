@@ -365,6 +365,15 @@ func TestRealShrinkRunningWindows(t *testing.T) {
 			began := time.Now()
 			obs, err := OnlineShrinkObstacles(context.Background(), d.DiskNumber, d.LogicalSectorSize, p, p.MinSizeBytes)
 			t.Logf("obstacles at minimum: %+v err=%v in %v", obs, err, time.Since(began))
+			for obs.LockedFiles = []string{"?"}; len(obs.LockedFiles) > 0; target += 1 << 30 {
+				if target >= p.SizeBytes {
+					t.Skip("the page file sits at the very end: only Pre-OS mode can shrink this one")
+				}
+				if obs, err = OnlineShrinkObstacles(context.Background(), d.DiskNumber, d.LogicalSectorSize, p, target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Logf("target %d MiB: %+v", target>>20, obs)
 			plan, err := planner.PlanResize(d, model.ResizeRequest{PartitionID: p.ID, NewSizeBytes: target})
 			if err != nil {
 				t.Fatal(err)

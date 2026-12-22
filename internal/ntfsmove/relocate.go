@@ -301,9 +301,13 @@ func FixedEnd(vol Volume) (int64, error) {
 		for _, s := range rec.Streams {
 			for i, e := range s.Extents {
 				if n == RecordMFT && (s.Type != AttrData || i > 0) {
-					continue // only the start of the MFT is pinned
+					continue
 				}
-				end = max(end, e.LCN+e.Count)
+				count := e.Count
+				if n == RecordMFT {
+					count = min(count, 16) // its first 16 records; the rest moves
+				}
+				end = max(end, e.LCN+count)
 			}
 		}
 	}

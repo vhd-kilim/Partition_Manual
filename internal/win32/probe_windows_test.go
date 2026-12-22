@@ -31,7 +31,7 @@ func dump(t *testing.T, d *PhysicalDiskDevice, tag string) []byte {
 }
 
 func TestRealProbeLayout(t *testing.T) {
-	for _, variant := range []string{"raw-only", "raw+GET", "raw+SET", "SET-only", "UPDATE", "SET-only-ro-close"} {
+	for _, variant := range []string{"raw+GROW", "GROW-only"} {
 		t.Run(variant, func(t *testing.T) {
 			n := newVirtualDisk(t, 600, 500)
 			held, err := os.Create(`T:\held.txt`)
@@ -67,23 +67,17 @@ func TestRealProbeLayout(t *testing.T) {
 				t.Fatal(err)
 			}
 			alive("fs shrunk")
-			if variant == "SET-only" || variant == "SET-only-ro-close" {
-				l := dump(t, dev, "before")
-				for i := 0; i < int(binary.LittleEndian.Uint32(l[4:])); i++ {
-					e := l[48+i*144:]
-					if binary.LittleEndian.Uint64(e[16:]) == p.SizeBytes {
-						binary.LittleEndian.PutUint64(e[16:], 300<<20)
-						e[28] = 1
-					}
-				}
-				_, err := deviceIoControl(dev.handle, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, l, nil)
-				t.Log("SET", err)
+			if variant == "GROW-only" {
+				grow(t, dev, -200<<20)
 			} else {
 				_, err := engine.ExecutePlan(context.Background(), rawOnly{dev}, plan, engine.ExecOptions{})
 				t.Log("raw commit", err)
 				alive("raw")
 				time.Sleep(time.Second)
 				alive("raw+1s")
+				if variant == "raw+GROW" {
+					grow(t, dev, -200<<20)
+				}
 				if variant == "raw+GET" {
 					dump(t, dev, "after raw")
 				}
@@ -99,6 +93,21 @@ func TestRealProbeLayout(t *testing.T) {
 			time.Sleep(2 * time.Second)
 			alive("after+2s")
 			dump(t, dev, "end")
+			gotDisk := findDisk(t, n)
+			t.Logf("on disk: %d MiB", ntfsPartition(t, gotDisk).SizeBytes>>20)
+			grow(t, dev, 100<<20)
+			alive("grown")
+			for _, delta := range []uint64{50, 30} {
+				d := findDisk(t, n)
+				p := ntfsPartition(t, d)
+				_ = held.Close()
+				err := movePartition(t, n, d, p, p.StartLBA+delta<<20/512)
+				q := ntfsPartition(t, findDisk(t, n))
+				t.Logf("move: %v letter %q guid %v", err, q.DriveLetter, q.VolumeGUID == p.VolumeGUID)
+				time.Sleep(2 * time.Second)
+				q = ntfsPartition(t, findDisk(t, n))
+				t.Logf("2s later: letter %q", q.DriveLetter)
+			}
 			t.Log(ps(t, "Get-Partition -DiskNumber "+itoa(n)+" | Format-Table PartitionNumber,DriveLetter,Size"))
 		})
 	}
@@ -115,3 +124,11 @@ func (r rawOnly) Sync() error                              { return r.d.Sync() }
 func (r rawOnly) SizeBytes() uint64                        { return r.d.SizeBytes() }
 func (r rawOnly) SectorSize() uint64                       { return r.d.SectorSize() }
 func (r rawOnly) Close() error                             { return nil }
+
+func grow(t *testing.T, d *PhysicalDiskDevice, n int64) {
+	var in [16]byte
+	binary.LittleEndian.PutUint32(in[:], 2)
+	binary.LittleEndian.PutUint64(in[8:], uint64(n))
+	_, err := deviceIoControl(d.handle, 0x0007C0D0, in[:], nil)
+	t.Logf("GROW %d: %v", n>>20, err)
+}

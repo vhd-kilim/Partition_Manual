@@ -649,6 +649,10 @@ func (s *Server) handlePlanTransfer(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := s.checkShrinks(r.Context(), disk, plan); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	s.storePlan(plan)
 	writeJSON(w, http.StatusOK, plan)
 }
@@ -671,6 +675,10 @@ func (s *Server) handlePlanResize(w http.ResponseWriter, r *http.Request) {
 	}
 	plan, err := planner.PlanResize(disk, req.ResizeRequest)
 	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.checkShrinks(r.Context(), disk, plan); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -699,6 +707,10 @@ func (s *Server) handlePlanCompact(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := s.checkShrinks(r.Context(), disk, plan); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	s.storePlan(plan)
 	writeJSON(w, http.StatusOK, plan)
 }
@@ -721,6 +733,10 @@ func (s *Server) handlePlanMove(w http.ResponseWriter, r *http.Request) {
 	}
 	plan, err := planner.PlanMove(disk, req.MoveRequest)
 	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.checkShrinks(r.Context(), disk, plan); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}

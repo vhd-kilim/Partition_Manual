@@ -203,10 +203,16 @@ func execute(t *testing.T, n int, plan *model.Plan) error {
 		return err
 	}
 	defer func() { _ = dev.Close() }()
-	last := ""
+	last, began := "", time.Now()
+	logged := began
 	_, err = engine.ExecutePlan(context.Background(), dev, plan, engine.ExecOptions{
 		JournalPath: filepath.Join(t.TempDir(), "journal.json"),
-		OnProgress:  func(ev model.ProgressEvent) { last = ev.Message },
+		OnProgress: func(ev model.ProgressEvent) {
+			if last = ev.Message; time.Since(logged) > 10*time.Second {
+				logged = time.Now()
+				t.Logf("%v %s", time.Since(began), last)
+			}
+		},
 	})
 	t.Logf("last progress: %s", last)
 	return err

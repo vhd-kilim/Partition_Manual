@@ -244,9 +244,9 @@ func (d *PhysicalDiskDevice) takeLetters(changes []layoutChange) map[uint64]stri
 func restoreLetters(diskNumber int, letters map[uint64]string) {
 	const (
 		interval = 200 * time.Millisecond
-		stable   = 10
+		stable   = 2 * time.Second
 	)
-	seen := map[uint64]int{}
+	since := map[uint64]time.Time{} // when the right letter was first seen
 	for deadline := time.Now().Add(20 * time.Second); len(letters) > 0 && time.Now().Before(deadline); time.Sleep(interval) {
 		vols, err := enumerateMountedVolumes()
 		if err != nil {
@@ -255,12 +255,14 @@ func restoreLetters(diskNumber int, letters map[uint64]string) {
 		for start, want := range letters {
 			v := findVolumeStartingAt(diskNumber, start, vols)
 			if v != nil && strings.EqualFold(v.driveLetter, want) {
-				if seen[start]++; seen[start] >= stable {
+				if first, ok := since[start]; !ok {
+					since[start] = time.Now()
+				} else if time.Since(first) >= stable {
 					delete(letters, start)
 				}
 				continue
 			}
-			seen[start] = 0
+			delete(since, start)
 			if v == nil {
 				continue
 			}

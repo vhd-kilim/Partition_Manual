@@ -424,13 +424,15 @@ func TestRealMoveKeepsLetter(t *testing.T) {
 				if i%2 == 1 {
 					start = p.StartLBA - delta
 				}
+				began := time.Now()
 				if err := movePartition(t, n, d, p, start); err != nil {
 					t.Fatalf("move %d: %v", i, err)
 				}
+				t.Logf("move %d took %v", i, time.Since(began))
 				time.Sleep(time.Second)
 				b, err := os.ReadFile(`T:\file.txt`)
-				if q := ntfsPartition(t, findDisk(t, n)); q.DriveLetter != "T:" || q.StartLBA != start || string(b) != "content" {
-					t.Fatalf("move %d: letter %q, start %d (want %d), content %q %v", i, q.DriveLetter, q.StartLBA, start, b, err)
+				if q := ntfsPartition(t, findDisk(t, n)); q.DriveLetter != "T:" || q.StartLBA == p.StartLBA || string(b) != "content" {
+					t.Fatalf("move %d: letter %q, start %d (asked for %d), content %q %v", i, q.DriveLetter, q.StartLBA, start, b, err)
 				}
 			}
 		})

@@ -71,6 +71,8 @@
     toastTimer: null,
     preosStatus: null,
     modalAction: 'apply', // 'apply' | 'preos'
+    view: 'disks',
+    selectedGap: null, // start_lba of the selected unallocated space
   };
 
   const el = (id) => document.getElementById(id);
@@ -87,20 +89,26 @@
     return diskUsesMiB(disk) ? 'MiB' : 'GiB';
   }
 
+  function num(value, digits) {
+    const s = value.toFixed(digits);
+    return window.I18N.language() === 'en' ? s : s.replace('.', ',');
+  }
+
   function formatBytes(bytes) {
     if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-    if (bytes >= ONE_TIB) return `${(bytes / ONE_TIB).toFixed(2).replace('.', ',')} TiB`;
-    if (bytes >= ONE_GIB) return `${(bytes / ONE_GIB).toFixed(bytes % ONE_GIB === 0 ? 0 : 1).replace('.', ',')} GiB`;
-    if (bytes >= ONE_MIB) return `${(bytes / ONE_MIB).toFixed(bytes % ONE_MIB === 0 ? 0 : 1).replace('.', ',')} MiB`;
-    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1).replace('.', ',')} KiB`;
+    if (bytes >= ONE_TIB) return `${num(bytes / ONE_TIB, 2)} TiB`;
+    if (bytes >= ONE_GIB) return `${num(bytes / ONE_GIB, bytes % ONE_GIB === 0 ? 0 : 1)} GiB`;
+    if (bytes >= ONE_MIB) return `${num(bytes / ONE_MIB, bytes % ONE_MIB === 0 ? 0 : 1)} MiB`;
+    if (bytes >= 1024) return `${num(bytes / 1024, 1)} KiB`;
     return `${Math.round(bytes)} B`;
   }
 
   function formatDuration(sec) {
     if (!Number.isFinite(sec) || sec <= 0) return '0 s';
-    if (sec < 60) return `${sec.toFixed(sec < 10 ? 1 : 0).replace('.', ',')} s`;
+    if (sec < 60) return `${num(sec, sec < 10 ? 1 : 0)} s`;
     const mins = Math.floor(sec / 60);
     const rem = Math.round(sec % 60);
+    if (mins >= 60) return `${Math.floor(mins / 60)} h ${mins % 60} min`;
     return `${mins} min ${rem} s`;
   }
 
@@ -217,12 +225,13 @@
       data = null;
     }
     if (resp.status === 401) {
-      showAuthError(data && data.error ? data.error : 'Token de sessão ausente ou inválido. Abra a URL impressa pelo Partition Manual.');
+      showAuthError(data && data.error ? data.error : 'Feche esta janela e abra o Partition Manual de novo.');
       throw new Error((data && data.error) || 'Não autorizado (401)');
     }
     if (!resp.ok) {
       const msg = (data && data.error) || `Erro HTTP ${resp.status}`;
       const err = new Error(msg);
+      err.data = data;
       err.status = resp.status;
       throw err;
     }
@@ -243,7 +252,7 @@
       badge.classList.add('mode-physical');
       badge.textContent = 'Discos do computador';
     }
-    badge.classList.toggle('hidden', state.mode !== 'image' && state.mode !== 'physical');
+    badge.classList.toggle('hidden', state.mode !== 'image');
 
     const adminEl = el('admin-status');
     if (state.mode === 'image' || state.mode === 'unsupported') {
@@ -300,7 +309,8 @@
       imgBar.classList.add('hidden');
     }
 
-    el('env-summary').textContent = `${st.os} · v${st.version || 'dev'}`;
+    el('env-summary').textContent = `Partition Manual ${st.version || 'dev'}`;
+    el('admin-status').classList.toggle('hidden', Boolean(st.is_admin));
   }
 
   function renderDiskSelector() {
@@ -338,7 +348,7 @@
         badges.appendChild(makeEl('span', 'meta-badge', 'Sem TRIM'));
       }
       badges.appendChild(makeEl('span', 'meta-badge mono', sectorBadgeText(d)));
-      badges.appendChild(makeEl('span', 'meta-badge', (d.table_type || 'gpt').toUpperCase()));
+      badges.appendChild(makeEl('span', 'meta-badge', d.table_type === 'unknown' ? 'Não inicializado' : (d.table_type || 'gpt').toUpperCase()));
       btn.appendChild(badges);
 
       const health = computeDiskHealth(d);
@@ -385,13 +395,27 @@
     return segs.map((s, i) => Object.assign({}, s, { widthPct: widths[i] }));
   }
 
+  function makeClickable(node, action) {
+    node.setAttribute('role', 'button');
+    node.setAttribute('tabindex', '0');
+    node.addEventListener('click', action);
+    node.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        action();
+      }
+    });
+  }
+
   function renderDiskMap(container, disk, opts = {}) {
     clearNode(container);
     if (!disk) return;
 
     const segs = buildSegments(disk);
     if (!segs.length) {
-      container.appendChild(makeEl('div', 'empty-cell', disk.layout_error
+      container.appendChild(makeEl('div', 'empty-cell', disk.table_type !== 'gpt' && disk.table_type !== 'mbr'
+        ? 'Disco sem tabela de partições. Selecione-o e clique em "Inicializar disco".'
+        : disk.layout_error
         ? `Não foi possível ler as partições deste disco: ${disk.layout_error}`
         : 'Nenhuma partição encontrada.'));
       return;
@@ -400,6 +424,7 @@
     const compact = Boolean(opts.compact);
     const changeMap = opts.changeMap || null;
     const interactive = Boolean(opts.interactive);
+    const onPartition = opts.onPartition || onPartitionClicked;
 
     for (const seg of segs) {
       if (seg.kind === 'gap') {
@@ -420,6 +445,11 @@
             ['LBA', `${g.start_lba} – ${g.end_lba}`],
           ],
         });
+        if (opts.onGap) {
+          div.classList.add('clickable');
+          if (state.selectedGap === g.start_lba && state.activeDiskId === disk.id) div.classList.add('selected');
+          makeClickable(div, () => opts.onGap(g));
+        }
         container.appendChild(div);
         continue;
       }
@@ -428,7 +458,7 @@
       const color = colorForRole(p.os_role);
       const changeTag = changeMap && changeMap[p.id];
       const cls = ['map-seg'];
-      if (interactive && p.id === state.selectedPartitionId) cls.push('selected');
+      if (interactive && p.id === state.selectedPartitionId && disk.id === state.activeDiskId) cls.push('selected');
       if (changeTag) cls.push('changed');
 
       const btn = makeEl('div', cls.join(' '));
@@ -436,15 +466,7 @@
       btn.style.flexBasis = '0';
       btn.style.setProperty('--seg-color', color);
       if (interactive) {
-        btn.setAttribute('role', 'button');
-        btn.setAttribute('tabindex', '0');
-        btn.addEventListener('click', () => onPartitionClicked(p));
-        btn.addEventListener('keydown', (ev) => {
-          if (ev.key === 'Enter' || ev.key === ' ') {
-            ev.preventDefault();
-            onPartitionClicked(p);
-          }
-        });
+        makeClickable(btn, () => onPartition(p));
       }
 
       btn.appendChild(makeEl('div', 'map-seg-header'));
@@ -489,6 +511,7 @@
         ['Usado / Livre', p.used_known ? `${formatBytes(p.used_bytes)} / ${formatBytes(p.free_bytes)}` : 'Desconhecido'],
         ['LBA', `${p.start_lba} – ${p.end_lba}`],
         ['Alinhamento', alignText],
+        ...(p.is_active_os ? [['Windows', 'em uso agora']] : []),
       ];
       attachTooltip(btn, { title: partDisplayName(p), rows });
 
@@ -861,7 +884,7 @@
 
   async function requestPlan() {
     const disk = activeDisk();
-    if (!disk || state.busy) return;
+    if (!disk || state.busy || state.view !== 'resize') return;
 
     const uBytes = unitBytes(disk);
     const logSize = disk.logical_sector_size || 512;
@@ -1324,6 +1347,7 @@
       const node = el(id);
       if (node) node.classList.toggle('hidden', !hasDisk);
     }
+    if (window.PM.onRender) window.PM.onRender();
     if (!hasDisk) return;
     renderCurrentMap();
     populateWorkbenchSelectors(applySmartDefaults);
@@ -1338,7 +1362,7 @@
 
   async function loadInitialState() {
     if (!state.token) {
-      showAuthError('Token ausente na URL. Abra exatamente o endereço com ?token=... exibido pelo comando partition-manual gui.');
+      showAuthError('Feche esta janela e abra o Partition Manual de novo.');
       return;
     }
     try {
@@ -1502,7 +1526,7 @@
     }
 
     const confirmText = el('confirm-input').value.trim();
-    if ((state.mode === 'physical' || isPreOS) && confirmText.toUpperCase() !== 'CONFIRMAR') {
+    if ((state.mode === 'physical' || isPreOS) && !['CONFIRMAR', 'CONFIRM'].includes(confirmText.toUpperCase())) {
       showToast(`Digite exatamente CONFIRMAR para ${isPreOS ? 'agendar no Modo Pré-OS' : 'aplicar no disco físico'}.`, 'error');
       return;
     }
@@ -1801,8 +1825,16 @@
     });
   }
 
+  // Used by tools.js.
+  window.PM = {
+    state, el, makeEl, clearNode, formatBytes, formatDuration, partDisplayName, topLevelPartitions, unitBytes, unitName,
+    mediaBadgeInfo, computeDiskHealth, isUserPartition, colorForRole, attachTooltip, makeClickable, renderDiskMap,
+    renderLegend, showToast, apiFetch, refreshStatusAndDisks, renderAll, renderPlan, renderPlanIdle, schedulePlan,
+    setActiveTab, onPartitionClicked, ROLE_LABELS, FS_LABELS, onRender: null, activeDisk,
+  };
+
   document.addEventListener('DOMContentLoaded', () => {
     wireEvents();
-    void loadInitialState();
+    window.PM.start = loadInitialState();
   });
 })();

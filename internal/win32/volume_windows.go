@@ -467,7 +467,9 @@ func lockAndDismountDiskVolumes(diskNumber int, sectorSize, startLBA, endLBA uin
 			return nil, fmt.Errorf("falha ao desmontar volume %s (%s): %w", vol.driveLetter, vol.volumeDevicePath, err)
 		}
 
-		if _, err := deviceIoControl(handle, FSCTL_ALLOW_EXTENDED_DASD_IO, nil, nil); err != nil {
+		// Volumes without a filesystem refuse this as an invalid parameter and do not need it.
+		const errInvalidParameter = syscall.Errno(87)
+		if _, err := deviceIoControl(handle, FSCTL_ALLOW_EXTENDED_DASD_IO, nil, nil); err != nil && !errors.Is(err, errInvalidParameter) {
 			_, _ = deviceIoControl(handle, FSCTL_UNLOCK_VOLUME, nil, nil)
 			_ = syscall.CloseHandle(handle)
 			_ = cleanup(locked)
